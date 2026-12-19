@@ -1,0 +1,103 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! SCRAM-SHA-256 client for PostgreSQL.
+
+use crate::base64;
+use crate::error::Error;
+use crate::sha256::{hmac_sha256, pbkdf2_sha256, sha256};
+
+/// Client state for one SCRAM handshake.
+pub struct ScramClient {
+    password: String,
+    client_nonce: String,
+    client_first_bare: String,
+    server_first: String,
+}
+
+impl ScramClient {
+    /// Start a handshake with `password` and `nonce`.
+    pub fn new(password: &str, nonce: &str) -> ScramClient {
+        let client_first_bare = format!("n=,r={nonce}");
+        ScramClient {
+            password: password.to_string(),
+            client_nonce: nonce.to_string(),
+            client_first_bare,
+            server_first: String::new(),
+        }
+    }
+
+    /// SASL initial response, including the GS2 header.
+    pub fn client_first(&self) -> String {
+        format!("n,,{}", self.client_first_bare)
+    }
+
+    /// Build the client-final message from the server-first payload.
+    pub fn client_final(&mut self, server_first: &str) -> Result<String, Error> {
+        self.server_first = server_first.to_string();
+        let nonce = field(server_first, "r")?;
+        if !nonce.starts_with(&self.client_nonce) {
+            return Err(Error::Auth("scram nonce"));
+        }
+        let salt = base64::decode(field(server_first, "s")?).map_err(|_| Error::Auth("scram salt"))?;
+        let rounds: u32 = field(server_first, "i")?
+            .parse()
+            .map_err(|_| Error::Auth("scram rounds"))?;
+        let client_final_bare = format!("c=biws,r={nonce}");
+        let auth_message = format!(
+            "{},{},{}",
+            self.client_first_bare, self.server_first, client_final_bare
+        );
+        let salted = pbkdf2_sha256(self.password.as_bytes(), &salt, rounds);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
+        let mut proof = [0u8; 32];
+        for index in 0..32 {
+            proof[index] = client_key[index] ^ client_signature[index];
+        }
+        Ok(format!("{client_final_bare},p={}", base64::encode(&proof)))
+    }
+
+    /// Check the server-final verifier.
+    pub fn verify_server_final(&self, server_final: &str) -> Result<(), Error> {
+        let nonce = field(&self.server_first, "r")?;
+        let client_final_bare = format!("c=biws,r={nonce}");
+        let auth_message = format!(
+            "{},{},{}",
+            self.client_first_bare, self.server_first, client_final_bare
+        );
+        let salt = base64::decode(field(&self.server_first, "s")?).map_err(|_| Error::Auth("scram salt"))?;
+        let rounds: u32 = field(&self.server_first, "i")?
+            .parse()
+            .map_err(|_| Error::Auth("scram rounds"))?;
+        let salted = pbkdf2_sha256(self.password.as_bytes(), &salt, rounds);
+        let server_key = hmac_sha256(&salted, b"Server Key");
+        let signature = hmac_sha256(&server_key, auth_message.as_bytes());
+        let expected = base64::encode(&signature);
+        if field(server_final, "v")? != expected {
+            return Err(Error::Auth("scram server signature"));
+        }
+        Ok(())
+    }
+}
+
+fn field<'a>(message: &'a str, name: &str) -> Result<&'a str, Error> {
+    for part in message.split(',') {
+        if let Some(value) = part.strip_prefix(&format!("{name}=")) {
+            return Ok(value);
+        }
+    }
+    Err(Error::Auth("scram field"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_first_uses_the_gs2_header() {
+        let client = ScramClient::new("pencil", "rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(client.client_first(), "n,,n=,r=rOprNGfwEbeRWgbNEkqO");
+    }
+}

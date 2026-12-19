@@ -1,0 +1,50 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Errors from the PostgreSQL client.
+
+use std::fmt;
+use std::io;
+
+/// Failure while connecting or querying PostgreSQL.
+#[derive(Debug)]
+pub enum Error {
+    /// Socket failure.
+    Io(io::Error),
+    /// The server sent bytes this client does not accept.
+    Protocol(&'static str),
+    /// Authentication failed or used an unsupported method.
+    Auth(&'static str),
+    /// The server returned an error response.
+    Server(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(error) => write!(f, "{error}"),
+            Error::Protocol(why) => write!(f, "postgres protocol: {why}"),
+            Error::Auth(why) => write!(f, "postgres auth: {why}"),
+            Error::Server(why) => write!(f, "postgres: {why}"),
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Error {
+        Error::Io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_includes_the_reason() {
+        assert_eq!(
+            Error::Protocol("short").to_string(),
+            "postgres protocol: short"
+        );
+    }
+}

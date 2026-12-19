@@ -1,0 +1,274 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! PostgreSQL TCP client.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+
+use crate::base64;
+use crate::error::Error;
+use crate::md5::md5;
+use crate::message::{
+    read_cstr, read_i32, read_message, write_password, write_query, write_startup,
+};
+use crate::scram::ScramClient;
+use crate::sha256::hex;
+
+/// One result row. Missing values are `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Column values in order.
+    pub values: Vec<Option<String>>,
+}
+
+/// Connected PostgreSQL session.
+pub struct Client {
+    stream: BufReader<TcpStream>,
+}
+
+/// Connection settings.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Host name or address.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Role name.
+    pub user: String,
+    /// Password. Empty for trust auth.
+    pub password: String,
+    /// Database name.
+    pub database: String,
+}
+
+impl Client {
+    /// Connect and authenticate.
+    pub fn connect(config: &Config) -> Result<Client, Error> {
+        let stream = TcpStream::connect((config.host.as_str(), config.port))?;
+        let writer = stream.try_clone()?;
+        let mut client = Client {
+            stream: BufReader::new(stream),
+        };
+        let mut writer = writer;
+        write_startup(&mut writer, &config.user, &config.database)?;
+        client.authenticate(&mut writer, config)?;
+        Ok(client)
+    }
+
+    /// Run a simple query and collect rows.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Row>, Error> {
+        let mut writer = self.stream.get_ref().try_clone()?;
+        write_query(&mut writer, sql)?;
+        let mut rows = Vec::new();
+        loop {
+            let message = read_message(&mut self.stream)?;
+            match message.tag {
+                b'T' | b'N' | b'S' => {}
+                b'D' => rows.push(parse_data_row(&message.payload)?),
+                b'C' => {}
+                b'Z' => return Ok(rows),
+                b'E' => {
+                    let why = error_text(&message.payload);
+                    self.drain_until_ready()?;
+                    return Err(Error::Server(why));
+                }
+                _ => return Err(Error::Protocol("unexpected query message")),
+            }
+        }
+    }
+
+    fn drain_until_ready(&mut self) -> Result<(), Error> {
+        loop {
+            let message = read_message(&mut self.stream)?;
+            match message.tag {
+                b'Z' => return Ok(()),
+                b'T' | b'N' | b'S' | b'D' | b'C' | b'E' => {}
+                _ => return Err(Error::Protocol("unexpected query message")),
+            }
+        }
+    }
+
+    fn authenticate<W: Write>(&mut self, writer: &mut W, config: &Config) -> Result<(), Error> {
+        let mut scram: Option<ScramClient> = None;
+        loop {
+            let message = read_message(&mut self.stream)?;
+            match message.tag {
+                b'R' => {
+                    let code = read_i32(&message.payload, 0)?;
+                    match code {
+                        0 => {}
+                        3 => write_password(writer, &config.password)?,
+                        5 => {
+                            if message.payload.len() < 8 {
+                                return Err(Error::Auth("md5 salt"));
+                            }
+                            let salt = &message.payload[4..8];
+                            write_password(writer, &md5_password(&config.user, &config.password, salt))?;
+                        }
+                        10 => {
+                            let nonce = random_nonce()?;
+                            let mut client = ScramClient::new(&config.password, &nonce);
+                            write_sasl_initial(writer, &client.client_first())?;
+                            scram = Some(client);
+                        }
+                        11 => {
+                            let client = scram.as_mut().ok_or(Error::Auth("scram state"))?;
+                            let server_first = String::from_utf8(message.payload[4..].to_vec())
+                                .map_err(|_| Error::Auth("scram text"))?;
+                            let final_message = client.client_final(&server_first)?;
+                            crate::message::write_message(writer, b'p', final_message.as_bytes())?;
+                        }
+                        12 => {
+                            let client = scram.as_ref().ok_or(Error::Auth("scram state"))?;
+                            let server_final = String::from_utf8(message.payload[4..].to_vec())
+                                .map_err(|_| Error::Auth("scram text"))?;
+                            client.verify_server_final(&server_final)?;
+                        }
+                        _ => return Err(Error::Auth("unsupported auth method")),
+                    }
+                }
+                b'S' | b'K' | b'N' => {}
+                b'Z' => return Ok(()),
+                b'E' => return Err(Error::Server(error_text(&message.payload))),
+                _ => return Err(Error::Protocol("unexpected auth message")),
+            }
+        }
+    }
+}
+
+fn write_sasl_initial<W: Write>(writer: &mut W, client_first: &str) -> Result<(), Error> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"SCRAM-SHA-256");
+    payload.push(0);
+    payload.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+    payload.extend_from_slice(client_first.as_bytes());
+    crate::message::write_message(writer, b'p', &payload)
+}
+
+fn parse_data_row(payload: &[u8]) -> Result<Row, Error> {
+    if payload.len() < 2 {
+        return Err(Error::Protocol("short data row"));
+    }
+    let count = i16::from_be_bytes([payload[0], payload[1]]);
+    if count < 0 {
+        return Err(Error::Protocol("column count"));
+    }
+    let mut offset = 2;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        let len = read_i32(payload, offset)?;
+        offset += 4;
+        if len < 0 {
+            values.push(None);
+            continue;
+        }
+        let end = offset + len as usize;
+        let bytes = payload
+            .get(offset..end)
+            .ok_or(Error::Protocol("short column"))?;
+        let text = String::from_utf8(bytes.to_vec()).map_err(|_| Error::Protocol("utf8"))?;
+        values.push(Some(text));
+        offset = end;
+    }
+    Ok(Row { values })
+}
+
+fn error_text(payload: &[u8]) -> String {
+    let mut offset = 0;
+    while offset < payload.len() {
+        let code = payload[offset];
+        if code == 0 {
+            break;
+        }
+        offset += 1;
+        if let Ok((text, next)) = read_cstr(payload, offset) {
+            if code == b'M' {
+                return text;
+            }
+            offset = next;
+        } else {
+            break;
+        }
+    }
+    "server error".to_string()
+}
+
+fn md5_password(user: &str, password: &str, salt: &[u8]) -> String {
+    let inner = hex(&md5(format!("{password}{user}").as_bytes()));
+    let mut outer = inner.into_bytes();
+    outer.extend_from_slice(salt);
+    format!("md5{}", hex(&md5(&outer)))
+}
+
+fn random_nonce() -> Result<String, Error> {
+    let mut file = File::open("/dev/urandom")?;
+    let mut bytes = [0u8; 18];
+    file.read_exact(&mut bytes)?;
+    Ok(base64::encode(&bytes).replace('=', "").replace('+', "A").replace('/', "B"))
+}
+
+/// Escape a text value as a SQL literal.
+pub fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Replace `$1`, `$2`, ... with quoted literals.
+pub fn bind_params(sql: &str, params: &[&str]) -> String {
+    let mut out = sql.to_string();
+    for (index, param) in params.iter().enumerate().rev() {
+        let placeholder = format!("${}", index + 1);
+        out = out.replace(&placeholder, &quote_literal(param));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_params_quotes_values() {
+        let sql = bind_params("select $1, $2", &["a'b", "c"]);
+        assert_eq!(sql, "select 'a''b', 'c'");
+    }
+
+    #[test]
+    fn query_selects_a_literal() {
+        let mut client = test_client();
+        let rows = client.query("select 'ok'").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn query_keeps_the_session_after_an_error() {
+        let mut client = test_client();
+        let error = client
+            .query("select * from definitely_missing_table_xyz")
+            .unwrap_err();
+        assert!(error.to_string().contains("postgres:"));
+        let rows = client.query("select 'ok'").unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn bind_params_runs_against_postgres() {
+        let mut client = test_client();
+        let sql = bind_params("select $1", &["ok"]);
+        let rows = client.query(&sql).unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
+    }
+
+    fn test_client() -> Client {
+        Client::connect(&Config {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            user: "tiny".to_string(),
+            password: "tiny".to_string(),
+            database: "tiny".to_string(),
+        })
+        .unwrap()
+    }
+}

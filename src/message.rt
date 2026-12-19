@@ -1,0 +1,142 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! PostgreSQL frontend and backend message framing.
+
+use std::io::{Read, Write};
+
+use crate::error::Error;
+
+/// Maximum backend payload this client will read.
+pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// One backend message.
+#[derive(Debug)]
+pub struct Backend {
+    /// Message type tag.
+    pub tag: u8,
+    /// Payload after the length field.
+    pub payload: Vec<u8>,
+}
+
+/// Write a startup packet.
+pub fn write_startup<W: Write>(
+    writer: &mut W,
+    user: &str,
+    database: &str,
+) -> Result<(), Error> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    push_pair(&mut body, "user", user);
+    push_pair(&mut body, "database", database);
+    body.push(0);
+    let mut packet = Vec::new();
+    packet.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    packet.extend_from_slice(&body);
+    writer.write_all(&packet)?;
+    Ok(())
+}
+
+/// Write a tagged frontend message.
+pub fn write_message<W: Write>(writer: &mut W, tag: u8, payload: &[u8]) -> Result<(), Error> {
+    let mut packet = Vec::with_capacity(payload.len() + 5);
+    packet.push(tag);
+    packet.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+    packet.extend_from_slice(payload);
+    writer.write_all(&packet)?;
+    Ok(())
+}
+
+/// Write a password message.
+pub fn write_password<W: Write>(writer: &mut W, password: &str) -> Result<(), Error> {
+    let mut payload = password.as_bytes().to_vec();
+    payload.push(0);
+    write_message(writer, b'p', &payload)
+}
+
+/// Write a simple Query message.
+pub fn write_query<W: Write>(writer: &mut W, sql: &str) -> Result<(), Error> {
+    let mut payload = sql.as_bytes().to_vec();
+    payload.push(0);
+    write_message(writer, b'Q', &payload)
+}
+
+/// Read one backend message.
+pub fn read_message<R: Read>(reader: &mut R) -> Result<Backend, Error> {
+    let mut tag = [0u8; 1];
+    reader.read_exact(&mut tag)?;
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let len = i32::from_be_bytes(len_bytes);
+    if len < 4 {
+        return Err(Error::Protocol("message length"));
+    }
+    let payload_len = (len as usize) - 4;
+    if payload_len > MAX_PAYLOAD_BYTES {
+        return Err(Error::Protocol("message too large"));
+    }
+    let mut payload = vec![0u8; payload_len];
+    if !payload.is_empty() {
+        reader.read_exact(&mut payload)?;
+    }
+    Ok(Backend {
+        tag: tag[0],
+        payload,
+    })
+}
+
+/// Read a 32-bit big-endian integer from `payload` at `offset`.
+pub fn read_i32(payload: &[u8], offset: usize) -> Result<i32, Error> {
+    if payload.len() < offset + 4 {
+        return Err(Error::Protocol("short integer"));
+    }
+    Ok(i32::from_be_bytes([
+        payload[offset],
+        payload[offset + 1],
+        payload[offset + 2],
+        payload[offset + 3],
+    ]))
+}
+
+/// Read a C string from `payload` at `offset`. Returns the text and the next offset.
+pub fn read_cstr(payload: &[u8], offset: usize) -> Result<(String, usize), Error> {
+    let rest = payload.get(offset..).ok_or(Error::Protocol("short string"))?;
+    let end = rest
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or(Error::Protocol("unterminated string"))?;
+    let text = String::from_utf8(rest[..end].to_vec()).map_err(|_| Error::Protocol("utf8"))?;
+    Ok((text, offset + end + 1))
+}
+
+fn push_pair(body: &mut Vec<u8>, key: &str, value: &str) {
+    body.extend_from_slice(key.as_bytes());
+    body.push(0);
+    body.extend_from_slice(value.as_bytes());
+    body.push(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn reads_a_ready_message() {
+        let bytes = [b'Z', 0, 0, 0, 5, b'I'];
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let message = read_message(&mut cursor).unwrap();
+        assert_eq!(message.tag, b'Z');
+        assert_eq!(message.payload, b"I");
+    }
+
+    #[test]
+    fn rejects_an_oversized_message() {
+        let huge = (MAX_PAYLOAD_BYTES as i32) + 5;
+        let mut bytes = vec![b'D'];
+        bytes.extend_from_slice(&huge.to_be_bytes());
+        let mut cursor = Cursor::new(bytes);
+        let error = read_message(&mut cursor).unwrap_err();
+        assert_eq!(error.to_string(), "postgres protocol: message too large");
+    }
+}

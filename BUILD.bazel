@@ -1,0 +1,21 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "postgres",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "postgres_test",
+    size = "small",
+    crate = ":postgres",
+)
+
+rattle_library(
+    name = "postgres_unproved",
+    proved = False,
+    deps = ["@rattle//library/std"],
+)
