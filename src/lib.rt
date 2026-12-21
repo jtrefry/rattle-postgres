@@ -3,8 +3,9 @@
 
 //! PostgreSQL client over TCP.
 //!
-//! Connect, authenticate, and run simple queries. Parameters are bound as
-//! quoted text literals.
+//! Connect, authenticate, and run queries. [`Client::query_params`] sends
+//! parameters apart from the SQL, through the extended query protocol.
+//! [`bind_params`] still quotes them into the text for older callers.
 
 #![dialect(Rust)]
 
@@ -17,6 +18,7 @@ mod scram;
 
 pub use client::{bind_params, quote_literal, Client, Config, Row};
 pub use error::Error;
+pub use message::MAX_PARAMS;
 
 #[cfg(test)]
 mod tests {

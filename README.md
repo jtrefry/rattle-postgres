@@ -16,10 +16,23 @@ This slice covers:
 
 - `Config` with host, port, user, password, database, timeout, `allow_cleartext`, and `allow_md5`
 - `Client::connect` and `Client::query`
+- `Client::query_params` for `$1` text parameters sent apart from the SQL, through the extended query protocol
 - `Row` values as optional strings
-- `bind_params` and `quote_literal` for `$1` text parameters
+- `bind_params` and `quote_literal`, which quote `$1` text parameters into the SQL, kept for existing callers
 - SCRAM-SHA-256 authentication, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), and trust when no password is set. Cleartext and MD5 only when `Config` allows them
 - Backend messages capped at 8 MiB. A failed query drains until the session is ready again.
+
+## Query parameters
+
+Use `query_params` for any value that came from outside the program:
+
+```rust
+let rows = client.query_params("SELECT body FROM records WHERE id = $1", &[id])?;
+```
+
+It sends Parse, Bind, Execute, and Sync. Each value is a length-prefixed protocol field, so the server never reads it as SQL, whatever it holds. The server infers each parameter's type from the statement; cast where it cannot, as in `$1::int`. It runs one statement, refuses SQL that holds a NUL byte, and caps a call at `MAX_PARAMS` (32,767) values. After a server error, the session is ready for the next query.
+
+`bind_params` quotes values into the SQL text instead. Its quoting is tested, but it depends on the server's `standard_conforming_strings` setting staying on. Move callers to `query_params`: the arguments are the same.
 
 ## Login security
 

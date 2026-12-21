@@ -61,6 +61,56 @@ pub fn write_query<W: Write>(writer: &mut W, sql: &str) -> Result<(), Error> {
     write_message(writer, b'Q', &payload)
 }
 
+/// Most parameters one extended query can bind. The protocol counts them in
+/// an `i16`.
+pub const MAX_PARAMS: usize = 32767;
+
+/// Write Parse, Bind, Execute, and Sync for an unnamed statement whose text
+/// parameters `$1`, `$2`, ... are sent apart from the SQL. Each value is
+/// length-prefixed, so its bytes are never read as SQL.
+pub fn write_extended_query<W: Write>(writer: &mut W, sql: &str, params: &[&str]) -> Result<(), Error> {
+    if sql.as_bytes().contains(&0) {
+        return Err(Error::Protocol("query text holds a NUL byte"));
+    }
+    if params.len() > MAX_PARAMS {
+        return Err(Error::Protocol("too many query parameters"));
+    }
+    let count = i16::try_from(params.len()).map_err(|_| Error::Protocol("too many query parameters"))?;
+    let mut packet = Vec::new();
+
+    // Parse: unnamed statement, the SQL, and no declared parameter types.
+    let mut parse = Vec::with_capacity(sql.len() + 4);
+    parse.push(0);
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    write_message(&mut packet, b'P', &parse)?;
+
+    // Bind: unnamed portal and statement, text format for every parameter
+    // and result column.
+    let mut bind = Vec::new();
+    bind.push(0);
+    bind.push(0);
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&count.to_be_bytes());
+    for value in params {
+        let length = i32::try_from(value.len()).map_err(|_| Error::Protocol("query parameter too large"))?;
+        bind.extend_from_slice(&length.to_be_bytes());
+        bind.extend_from_slice(value.as_bytes());
+    }
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    write_message(&mut packet, b'B', &bind)?;
+
+    // Execute the unnamed portal with no row limit, then Sync.
+    let mut execute = vec![0];
+    execute.extend_from_slice(&0i32.to_be_bytes());
+    write_message(&mut packet, b'E', &execute)?;
+    write_message(&mut packet, b'S', &[])?;
+
+    writer.write_all(&packet)?;
+    Ok(())
+}
+
 /// Read one backend message.
 pub fn read_message<R: Read>(reader: &mut R) -> Result<Backend, Error> {
     let mut tag = [0u8; 1];
@@ -128,6 +178,37 @@ mod tests {
         let message = read_message(&mut cursor).unwrap();
         assert_eq!(message.tag, b'Z');
         assert_eq!(message.payload, b"I");
+    }
+
+    #[test]
+    fn extended_query_sends_values_apart_from_the_sql() {
+        let mut out = Vec::new();
+        write_extended_query(&mut out, "select $1", &["a'b"]).unwrap();
+        let mut expected = vec![b'P', 0, 0, 0, 17, 0];
+        expected.extend_from_slice(b"select $1\0");
+        expected.extend_from_slice(&[0, 0]);
+        expected.extend_from_slice(&[b'B', 0, 0, 0, 19, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3]);
+        expected.extend_from_slice(b"a'b");
+        expected.extend_from_slice(&[0, 0]);
+        expected.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn extended_query_refuses_nul_in_the_sql() {
+        let mut out = Vec::new();
+        let error = write_extended_query(&mut out, "select 1\0; drop table t", &[]).unwrap_err();
+        assert_eq!(error.to_string(), "postgres protocol: query text holds a NUL byte");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn extended_query_caps_the_parameter_count() {
+        let params = vec![""; MAX_PARAMS + 1];
+        let mut out = Vec::new();
+        let error = write_extended_query(&mut out, "select 1", &params).unwrap_err();
+        assert_eq!(error.to_string(), "postgres protocol: too many query parameters");
     }
 
     #[test]
