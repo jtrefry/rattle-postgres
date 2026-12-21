@@ -5,7 +5,8 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use crate::base64;
 use crate::error::Error;
@@ -41,12 +42,24 @@ pub struct Config {
     pub password: String,
     /// Database name.
     pub database: String,
+    /// Bound on connect and on each socket read and write.
+    pub timeout: Duration,
+    /// Allow cleartext password auth. Rattle has no TLS, so a cleartext
+    /// password crosses the network as typed. Leave this off unless the
+    /// database is on loopback or a trusted private link.
+    pub allow_cleartext: bool,
 }
 
 impl Client {
     /// Connect and authenticate.
     pub fn connect(config: &Config) -> Result<Client, Error> {
-        let stream = TcpStream::connect((config.host.as_str(), config.port))?;
+        let address = (config.host.as_str(), config.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or(Error::Protocol("host has no address"))?;
+        let stream = TcpStream::connect_timeout(&address, config.timeout)?;
+        stream.set_read_timeout(Some(config.timeout))?;
+        stream.set_write_timeout(Some(config.timeout))?;
         let writer = stream.try_clone()?;
         let mut client = Client {
             stream: BufReader::new(stream),
@@ -65,7 +78,7 @@ impl Client {
         loop {
             let message = read_message(&mut self.stream)?;
             match message.tag {
-                b'T' | b'N' | b'S' => {}
+                b'T' | b'N' | b'S' | b'I' => {}
                 b'D' => rows.push(parse_data_row(&message.payload)?),
                 b'C' => {}
                 b'Z' => return Ok(rows),
@@ -84,7 +97,7 @@ impl Client {
             let message = read_message(&mut self.stream)?;
             match message.tag {
                 b'Z' => return Ok(()),
-                b'T' | b'N' | b'S' | b'D' | b'C' | b'E' => {}
+                b'T' | b'N' | b'S' | b'D' | b'C' | b'E' | b'I' => {}
                 _ => return Err(Error::Protocol("unexpected query message")),
             }
         }
@@ -99,7 +112,8 @@ impl Client {
                     let code = read_i32(&message.payload, 0)?;
                     match code {
                         0 => {}
-                        3 => write_password(writer, &config.password)?,
+                        3 if config.allow_cleartext => write_password(writer, &config.password)?,
+                        3 => return Err(Error::Auth("cleartext password auth is disabled")),
                         5 => {
                             if message.payload.len() < 8 {
                                 return Err(Error::Auth("md5 salt"));
@@ -214,13 +228,35 @@ pub fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Replace `$1`, `$2`, ... with quoted literals.
+/// Replace `$1`, `$2`, ... with quoted literals in one pass over `sql`.
+/// Text inside a bound value is never scanned again, so a value that holds
+/// `$1` stays a plain literal. Placeholders past `params.len()` stay as written.
 pub fn bind_params(sql: &str, params: &[&str]) -> String {
-    let mut out = sql.to_string();
-    for (index, param) in params.iter().enumerate().rev() {
-        let placeholder = format!("${}", index + 1);
-        out = out.replace(&placeholder, &quote_literal(param));
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        let mut number = 0usize;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            number = number
+                .saturating_mul(10)
+                .saturating_add(usize::from(bytes[end] - b'0'));
+            end += 1;
+        }
+        if number >= 1 && number <= params.len() {
+            out.push_str(&sql[copied..index]);
+            out.push_str(&quote_literal(params[number - 1]));
+            copied = end;
+        }
+        index = end;
     }
+    out.push_str(&sql[copied..]);
     out
 }
 
@@ -232,6 +268,19 @@ mod tests {
     fn bind_params_quotes_values() {
         let sql = bind_params("select $1, $2", &["a'b", "c"]);
         assert_eq!(sql, "select 'a''b', 'c'");
+    }
+
+    #[test]
+    fn bind_params_never_rescans_a_bound_value() {
+        let sql = bind_params("select $1, $2", &["'; drop table t; --", "x$1"]);
+        assert_eq!(sql, "select '''; drop table t; --', 'x$1'");
+    }
+
+    #[test]
+    fn bind_params_handles_ten_or_more() {
+        let params = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+        let sql = bind_params("$10 $1 $11", &params);
+        assert_eq!(sql, "'10' '1' $11");
     }
 
     #[test]
@@ -268,6 +317,8 @@ mod tests {
             user: "tiny".to_string(),
             password: "tiny".to_string(),
             database: "tiny".to_string(),
+            timeout: Duration::from_secs(5),
+            allow_cleartext: false,
         })
         .unwrap()
     }
