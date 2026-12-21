@@ -14,12 +14,22 @@ This crate has no matching Axum crate. It speaks the PostgreSQL frontend protoco
 
 This slice covers:
 
-- `Config` with host, port, user, password, and database
+- `Config` with host, port, user, password, database, timeout, `allow_cleartext`, and `allow_md5`
 - `Client::connect` and `Client::query`
 - `Row` values as optional strings
 - `bind_params` and `quote_literal` for `$1` text parameters
-- Trust, cleartext, MD5, and SCRAM-SHA-256 authentication
+- SCRAM-SHA-256 authentication, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), and trust when no password is set. Cleartext and MD5 only when `Config` allows them
 - Backend messages capped at 8 MiB. A failed query drains until the session is ready again.
+
+## Login security
+
+Rattle has no TLS, so anyone on the network path can pose as the server. With a password set, the client accepts a login only after the server proves it knows the password with a SCRAM-SHA-256 signature, checked in constant time. It refuses:
+
+- a server that says the login worked without that proof, or that skips the final step
+- a switch to MD5 or cleartext, unless `Config` allows it, and any switch once SCRAM has started. A password is never sent for a refused method
+- fewer than 4,096 or more than 1,000,000 PBKDF2 rounds, a nonce the server did not extend, an empty salt, and unknown mandatory extensions
+
+Keep the database on loopback or a private network: queries and results still cross in the clear.
 
 ## Clone
 
@@ -27,11 +37,12 @@ Develop on x86-64 Linux. Sibling clones under one parent folder are the local Ba
 
 ```
 git clone https://github.com/anthropics/rattle.git
+git clone https://github.com/jtrefry/rattle-crypto.git
 git clone https://github.com/jtrefry/rattle-postgres.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-On the VM those folders live under `/home/j`. `MODULE.bazel` points `rattle` at `../rattle/rattle`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle` and `rattle_crypto` at `../rattle-crypto`.
 
 ## Build and test
 
@@ -50,12 +61,20 @@ The IO tests expect PostgreSQL on `127.0.0.1:5432` with role `tiny`, password `t
 ## Use from another Bazel module
 
 ```
+bazel_dep(name = "rattle_crypto")
+local_path_override(
+    module_name = "rattle_crypto",
+    path = "../rattle-crypto",
+)
+
 bazel_dep(name = "rattle_postgres")
 local_path_override(
     module_name = "rattle_postgres",
     path = "../rattle-postgres",
 )
 ```
+
+Bazel only honors overrides in the root module, so list `rattle_crypto` too.
 
 Then depend on `@rattle_postgres//:postgres`.
 

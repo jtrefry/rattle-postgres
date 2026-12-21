@@ -14,7 +14,6 @@ mod error;
 mod md5;
 mod message;
 mod scram;
-mod sha256;
 
 pub use client::{bind_params, quote_literal, Client, Config, Row};
 pub use error::Error;
