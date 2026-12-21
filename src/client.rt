@@ -12,7 +12,8 @@ use crate::base64;
 use crate::error::Error;
 use crate::md5::{hex, md5};
 use crate::message::{
-    read_cstr, read_i32, read_message, write_password, write_query, write_startup,
+    read_cstr, read_i32, read_message, write_extended_query, write_password, write_query,
+    write_startup,
 };
 use crate::scram::ScramClient;
 
@@ -90,6 +91,42 @@ impl Client {
                     let why = error_text(&message.payload);
                     self.drain_until_ready()?;
                     return Err(Error::Server(why));
+                }
+                _ => return Err(Error::Protocol("unexpected query message")),
+            }
+        }
+    }
+
+    /// Run `sql` with text parameters `$1`, `$2`, ... bound by the server, and
+    /// collect rows.
+    ///
+    /// The values travel apart from the SQL, in the extended query protocol,
+    /// so no value can change what the statement does. Prefer this to
+    /// [`bind_params`]. The server infers each parameter's type from the
+    /// statement; cast where it cannot, as in `$1::int`. One statement only.
+    pub fn query_params(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Row>, Error> {
+        let mut writer = self.stream.get_ref().try_clone()?;
+        write_extended_query(&mut writer, sql, params)?;
+        let mut rows = Vec::new();
+        let mut failure = None;
+        loop {
+            let message = read_message(&mut self.stream)?;
+            match message.tag {
+                // ParseComplete, BindComplete, NoData, CommandComplete,
+                // EmptyQueryResponse, notices, and parameter status.
+                b'1' | b'2' | b'n' | b'C' | b'I' | b'N' | b'S' => {}
+                b'D' if failure.is_none() => rows.push(parse_data_row(&message.payload)?),
+                // After an error the server skips to Sync, then sends ready.
+                b'E' => {
+                    if failure.is_none() {
+                        failure = Some(error_text(&message.payload));
+                    }
+                }
+                b'Z' => {
+                    return match failure {
+                        Some(why) => Err(Error::Server(why)),
+                        None => Ok(rows),
+                    };
                 }
                 _ => return Err(Error::Protocol("unexpected query message")),
             }
@@ -277,6 +314,7 @@ pub fn quote_literal(value: &str) -> String {
 }
 
 /// Replace `$1`, `$2`, ... with quoted literals in one pass over `sql`.
+/// Prefer [`Client::query_params`], which keeps values out of the SQL text.
 /// Text inside a bound value is never scanned again, so a value that holds
 /// `$1` stays a plain literal. Placeholders past `params.len()` stay as written.
 pub fn bind_params(sql: &str, params: &[&str]) -> String {
@@ -356,6 +394,50 @@ mod tests {
         let sql = bind_params("select $1", &["ok"]);
         let rows = client.query(&sql).unwrap();
         assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn query_params_returns_values_verbatim() {
+        let mut client = test_client();
+        let hostile = "'; drop table t; -- $1 \\ \"";
+        let rows = client.query_params("select $1, $2::int + 1", &[hostile, "41"]).unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some(hostile));
+        assert_eq!(rows[0].values[1].as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn query_params_writes_and_reads_a_table() {
+        let mut client = test_client();
+        client
+            .query("create temporary table params_check (id text primary key, body text)")
+            .unwrap();
+        let none = client
+            .query_params("insert into params_check values ($1, $2)", &["a", "it's"])
+            .unwrap();
+        assert!(none.is_empty());
+        let rows = client
+            .query_params("select body from params_check where id = $1", &["a"])
+            .unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some("it's"));
+        let missing = client
+            .query_params("select body from params_check where id = $1", &["a' or '1'='1"])
+            .unwrap();
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn query_params_keeps_the_session_after_an_error() {
+        let mut client = test_client();
+        let error = client.query_params("select $1::int", &["not a number"]).unwrap_err();
+        assert!(error.to_string().contains("postgres:"));
+        let wrong_count = client.query_params("select $1, $2", &["only one"]).unwrap_err();
+        assert!(wrong_count.to_string().contains("postgres:"));
+        let several = client.query_params("select 1; select 2", &[]).unwrap_err();
+        assert!(several.to_string().contains("postgres:"));
+        let rows = client.query_params("select $1", &["ok"]).unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
+        let rows = client.query("select 'still ok'").unwrap();
+        assert_eq!(rows[0].values[0].as_deref(), Some("still ok"));
     }
 
     // A fake server over loopback, for login rules a real server would
