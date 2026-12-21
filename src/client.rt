@@ -10,12 +10,11 @@ use std::time::Duration;
 
 use crate::base64;
 use crate::error::Error;
-use crate::md5::md5;
+use crate::md5::{hex, md5};
 use crate::message::{
     read_cstr, read_i32, read_message, write_password, write_query, write_startup,
 };
 use crate::scram::ScramClient;
-use crate::sha256::hex;
 
 /// One result row. Missing values are `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +37,8 @@ pub struct Config {
     pub port: u16,
     /// Role name.
     pub user: String,
-    /// Password. Empty for trust auth.
+    /// Password. Empty for trust auth. When set, the server must prove it
+    /// knows the password, through SCRAM, before the login counts.
     pub password: String,
     /// Database name.
     pub database: String,
@@ -48,6 +48,10 @@ pub struct Config {
     /// password crosses the network as typed. Leave this off unless the
     /// database is on loopback or a trusted private link.
     pub allow_cleartext: bool,
+    /// Allow MD5 password auth. The reply is a salted MD5 of the password,
+    /// which can be cracked offline, and the server proves nothing. Leave
+    /// this off unless the database is on loopback or a trusted private link.
+    pub allow_md5: bool,
 }
 
 impl Client {
@@ -103,27 +107,61 @@ impl Client {
         }
     }
 
+    /// Run the login. Rattle has no TLS, so anyone on the path can pose as
+    /// the server. With a password set, the login only counts once the
+    /// server has proved it knows the password with a SCRAM signature, or
+    /// the config allows a weak method and the client used it. A password
+    /// is never sent for a method the config refuses.
     fn authenticate<W: Write>(&mut self, writer: &mut W, config: &Config) -> Result<(), Error> {
         let mut scram: Option<ScramClient> = None;
+        let mut weak_sent = false;
+        let mut authenticated = false;
         loop {
             let message = read_message(&mut self.stream)?;
             match message.tag {
                 b'R' => {
+                    if authenticated {
+                        return Err(Error::Protocol("auth request after login"));
+                    }
                     let code = read_i32(&message.payload, 0)?;
+                    let started = scram.is_some() || weak_sent;
                     match code {
-                        0 => {}
-                        3 if config.allow_cleartext => write_password(writer, &config.password)?,
-                        3 => return Err(Error::Auth("cleartext password auth is disabled")),
+                        0 => {
+                            let proven = match &scram {
+                                Some(client) => client.verified(),
+                                None => weak_sent || config.password.is_empty(),
+                            };
+                            if !proven {
+                                return Err(Error::Auth("server did not prove it knows the password"));
+                            }
+                            authenticated = true;
+                        }
+                        3 | 5 if started => return Err(Error::Auth("auth method changed")),
+                        3 if !config.allow_cleartext => {
+                            return Err(Error::Auth("cleartext password auth is disabled"));
+                        }
+                        3 => {
+                            write_password(writer, &config.password)?;
+                            weak_sent = true;
+                        }
+                        5 if !config.allow_md5 => return Err(Error::Auth("md5 password auth is disabled")),
                         5 => {
                             if message.payload.len() < 8 {
                                 return Err(Error::Auth("md5 salt"));
                             }
                             let salt = &message.payload[4..8];
                             write_password(writer, &md5_password(&config.user, &config.password, salt))?;
+                            weak_sent = true;
                         }
                         10 => {
+                            if started {
+                                return Err(Error::Auth("auth method changed"));
+                            }
+                            if !offers_scram_sha_256(&message.payload[4..]) {
+                                return Err(Error::Auth("server does not offer SCRAM-SHA-256"));
+                            }
                             let nonce = random_nonce()?;
-                            let mut client = ScramClient::new(&config.password, &nonce);
+                            let client = ScramClient::new(&config.password, &nonce);
                             write_sasl_initial(writer, &client.client_first())?;
                             scram = Some(client);
                         }
@@ -135,7 +173,7 @@ impl Client {
                             crate::message::write_message(writer, b'p', final_message.as_bytes())?;
                         }
                         12 => {
-                            let client = scram.as_ref().ok_or(Error::Auth("scram state"))?;
+                            let client = scram.as_mut().ok_or(Error::Auth("scram state"))?;
                             let server_final = String::from_utf8(message.payload[4..].to_vec())
                                 .map_err(|_| Error::Auth("scram text"))?;
                             client.verify_server_final(&server_final)?;
@@ -144,12 +182,18 @@ impl Client {
                     }
                 }
                 b'S' | b'K' | b'N' => {}
-                b'Z' => return Ok(()),
+                b'Z' if authenticated => return Ok(()),
+                b'Z' => return Err(Error::Protocol("ready before login")),
                 b'E' => return Err(Error::Server(error_text(&message.payload))),
                 _ => return Err(Error::Protocol("unexpected auth message")),
             }
         }
     }
+}
+
+/// True when the SASL mechanism list holds `SCRAM-SHA-256`.
+fn offers_scram_sha_256(list: &[u8]) -> bool {
+    list.split(|byte| *byte == 0).any(|name| name == b"SCRAM-SHA-256")
 }
 
 fn write_sasl_initial<W: Write>(writer: &mut W, client_first: &str) -> Result<(), Error> {
@@ -216,11 +260,15 @@ fn md5_password(user: &str, password: &str, salt: &[u8]) -> String {
     format!("md5{}", hex(&md5(&outer)))
 }
 
+/// 18 random bytes from the kernel, as printable SCRAM nonce text.
 fn random_nonce() -> Result<String, Error> {
     let mut file = File::open("/dev/urandom")?;
     let mut bytes = [0u8; 18];
     file.read_exact(&mut bytes)?;
-    Ok(base64::encode(&bytes).replace('=', "").replace('+', "A").replace('/', "B"))
+    // Standard base64 of 18 bytes has no padding, and its `+` and `/` are
+    // valid nonce characters, so it needs no rewriting. The old rewrite
+    // mapped `+` to `A` and `/` to `B`, which cut the nonce's entropy.
+    Ok(base64::encode(&bytes))
 }
 
 /// Escape a text value as a SQL literal.
@@ -310,6 +358,304 @@ mod tests {
         assert_eq!(rows[0].values[0].as_deref(), Some("ok"));
     }
 
+    // A fake server over loopback, for login rules a real server would
+    // never break. Each script plays one server and reports what it saw.
+    mod fake {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread::{self, JoinHandle};
+        use std::time::Duration;
+
+        use super::super::Config;
+
+        pub(super) fn config(port: u16, password: &str) -> Config {
+            Config {
+                host: "127.0.0.1".to_string(),
+                port,
+                user: "u".to_string(),
+                password: password.to_string(),
+                database: "d".to_string(),
+                timeout: Duration::from_secs(5),
+                allow_cleartext: false,
+                allow_md5: false,
+            }
+        }
+
+        /// Start a server that runs `script` on its one connection, after
+        /// reading the startup packet.
+        pub(super) fn server<F>(script: F) -> (u16, JoinHandle<Vec<u8>>)
+        where
+            F: FnOnce(&mut TcpStream) -> Vec<u8> + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut startup = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+                stream.read_exact(&mut startup).unwrap();
+                script(&mut stream)
+            });
+            (port, handle)
+        }
+
+        pub(super) fn send(stream: &mut TcpStream, tag: u8, payload: &[u8]) {
+            let mut packet = vec![tag];
+            packet.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+            packet.extend_from_slice(payload);
+            stream.write_all(&packet).unwrap();
+        }
+
+        pub(super) fn auth(stream: &mut TcpStream, code: i32, rest: &[u8]) {
+            let mut payload = code.to_be_bytes().to_vec();
+            payload.extend_from_slice(rest);
+            send(stream, b'R', &payload);
+        }
+
+        /// Read one frontend message, or `None` once the client hangs up.
+        pub(super) fn read(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+            let mut head = [0u8; 5];
+            stream.read_exact(&mut head).ok()?;
+            let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let mut payload = vec![0u8; len - 4];
+            stream.read_exact(&mut payload).ok()?;
+            Some((head[0], payload))
+        }
+
+        /// Everything the client sends until it hangs up.
+        pub(super) fn rest(stream: &mut TcpStream) -> Vec<u8> {
+            let mut all = Vec::new();
+            let _ = stream.read_to_end(&mut all);
+            all
+        }
+
+        pub(super) fn ready(stream: &mut TcpStream) {
+            auth(stream, 0, &[]);
+            send(stream, b'Z', b"I");
+        }
+    }
+
+    use crypto::{hmac_sha256, pbkdf2_sha256, sha256};
+
+    const SALT: &[u8] = b"fake-server-salt";
+
+    /// Play the server side of SCRAM-SHA-256 for `password`. `tamper` may
+    /// change the server-final message. Returns whether the client's proof
+    /// was right.
+    fn scram_server(
+        stream: &mut std::net::TcpStream,
+        password: &str,
+        rounds: u32,
+        tamper: fn(String) -> String,
+    ) -> bool {
+        fake::auth(stream, 10, b"SCRAM-SHA-256\0\0");
+        let (_, initial) = fake::read(stream).unwrap();
+        let text = String::from_utf8(initial[18..].to_vec()).unwrap();
+        let client_first_bare = text.strip_prefix("n,,").unwrap().to_string();
+        let client_nonce = client_first_bare.strip_prefix("n=,r=").unwrap().to_string();
+        let server_first = format!("r={client_nonce}server,s={},i={rounds}", base64::encode(SALT));
+        fake::auth(stream, 11, server_first.as_bytes());
+        let (_, final_message) = fake::read(stream).unwrap();
+        let final_message = String::from_utf8(final_message).unwrap();
+        let (without_proof, proof) = final_message.split_once(",p=").unwrap();
+        let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+        let mut salted = [0u8; 32];
+        pbkdf2_sha256(password.as_bytes(), SALT, rounds, &mut salted).unwrap();
+        let stored_key = sha256(&hmac_sha256(&salted, b"Client Key"));
+        let signature = hmac_sha256(&stored_key, auth_message.as_bytes());
+        let proof = base64::decode(proof).unwrap();
+        let client_key: Vec<u8> = proof.iter().zip(signature.iter()).map(|(a, b)| a ^ b).collect();
+        let proof_ok = sha256(&client_key) == stored_key;
+        let server_signature = hmac_sha256(&hmac_sha256(&salted, b"Server Key"), auth_message.as_bytes());
+        let server_final = tamper(format!("v={}", base64::encode(&server_signature)));
+        fake::auth(stream, 12, server_final.as_bytes());
+        proof_ok
+    }
+
+    fn keep(message: String) -> String {
+        message
+    }
+
+    #[test]
+    fn a_full_scram_login_succeeds() {
+        let (port, server) = fake::server(|stream| {
+            let proof_ok = scram_server(stream, "pw", 4096, keep);
+            fake::ready(stream);
+            vec![proof_ok as u8]
+        });
+        assert!(Client::connect(&fake::config(port, "pw")).is_ok());
+        assert_eq!(server.join().unwrap(), vec![1], "the server rejected the client proof");
+    }
+
+    #[test]
+    fn a_server_that_skips_the_scram_signature_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 10, b"SCRAM-SHA-256\0\0");
+            fake::read(stream).unwrap();
+            fake::ready(stream);
+            Vec::new()
+        });
+        let error = Client::connect(&fake::config(port, "pw")).err().unwrap();
+        assert!(error.to_string().contains("did not prove"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_skips_the_final_after_the_challenge_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 10, b"SCRAM-SHA-256\0\0");
+            let (_, initial) = fake::read(stream).unwrap();
+            let text = String::from_utf8(initial[18..].to_vec()).unwrap();
+            let nonce = text.strip_prefix("n,,n=,r=").unwrap().to_string();
+            let first = format!("r={nonce}x,s={},i=4096", base64::encode(SALT));
+            fake::auth(stream, 11, first.as_bytes());
+            fake::read(stream).unwrap();
+            fake::ready(stream);
+            Vec::new()
+        });
+        assert!(Client::connect(&fake::config(port, "pw")).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_wrong_scram_signature_is_refused() {
+        fn flip(message: String) -> String {
+            let mut bytes = base64::decode(message.strip_prefix("v=").unwrap()).unwrap();
+            bytes[0] ^= 1;
+            format!("v={}", base64::encode(&bytes))
+        }
+        let (port, server) = fake::server(|stream| {
+            scram_server(stream, "other", 4096, flip);
+            fake::ready(stream);
+            Vec::new()
+        });
+        let error = Client::connect(&fake::config(port, "pw")).err().unwrap();
+        assert!(error.to_string().contains("server signature"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_does_not_know_the_password_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            scram_server(stream, "guess", 4096, keep);
+            fake::ready(stream);
+            Vec::new()
+        });
+        assert!(Client::connect(&fake::config(port, "pw")).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn trust_is_refused_when_a_password_is_set() {
+        let (port, server) = fake::server(|stream| {
+            fake::ready(stream);
+            fake::rest(stream)
+        });
+        assert!(Client::connect(&fake::config(port, "pw")).is_err());
+        assert!(server.join().unwrap().is_empty(), "the client sent something");
+    }
+
+    #[test]
+    fn trust_is_accepted_without_a_password() {
+        let (port, server) = fake::server(|stream| {
+            fake::ready(stream);
+            Vec::new()
+        });
+        assert!(Client::connect(&fake::config(port, "")).is_ok());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn md5_and_cleartext_are_refused_without_sending_the_password() {
+        for request in [(5i32, b"salt".to_vec()), (3i32, Vec::new())].iter() {
+            let (code, rest) = request.clone();
+            let (port, server) = fake::server(move |stream| {
+                fake::auth(stream, code, &rest);
+                fake::rest(stream)
+            });
+            let error = Client::connect(&fake::config(port, "pw")).err().unwrap();
+            assert!(error.to_string().contains("disabled"), "{error}");
+            let sent = server.join().unwrap();
+            assert!(!sent.windows(2).any(|w| w == b"pw"), "the password was sent");
+            assert!(!sent.contains(&b'p'), "a password message was sent");
+        }
+    }
+
+    #[test]
+    fn md5_is_used_only_when_allowed() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 5, b"salt");
+            let (tag, _) = fake::read(stream).unwrap();
+            fake::ready(stream);
+            vec![tag]
+        });
+        let mut config = fake::config(port, "pw");
+        config.allow_md5 = true;
+        assert!(Client::connect(&config).is_ok());
+        assert_eq!(server.join().unwrap(), vec![b'p']);
+    }
+
+    #[test]
+    fn a_downgrade_after_scram_starts_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 10, b"SCRAM-SHA-256\0\0");
+            fake::read(stream).unwrap();
+            fake::auth(stream, 5, b"salt");
+            fake::rest(stream)
+        });
+        let mut config = fake::config(port, "pw");
+        config.allow_md5 = true;
+        assert!(Client::connect(&config).is_err());
+        assert!(server.join().unwrap().is_empty(), "the client answered the downgrade");
+    }
+
+    #[test]
+    fn low_rounds_are_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 10, b"SCRAM-SHA-256\0\0");
+            let (_, initial) = fake::read(stream).unwrap();
+            let text = String::from_utf8(initial[18..].to_vec()).unwrap();
+            let nonce = text.strip_prefix("n,,n=,r=").unwrap().to_string();
+            let first = format!("r={nonce}x,s={},i=1", base64::encode(SALT));
+            fake::auth(stream, 11, first.as_bytes());
+            fake::rest(stream)
+        });
+        let error = Client::connect(&fake::config(port, "pw")).err().unwrap();
+        assert!(error.to_string().contains("rounds"), "{error}");
+        assert!(server.join().unwrap().is_empty(), "the client sent a proof");
+    }
+
+    #[test]
+    fn a_mechanism_list_without_scram_sha_256_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::auth(stream, 10, b"SCRAM-SHA-256-PLUS\0\0");
+            fake::rest(stream)
+        });
+        assert!(Client::connect(&fake::config(port, "pw")).is_err());
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ready_before_login_is_refused() {
+        let (port, server) = fake::server(|stream| {
+            fake::send(stream, b'Z', b"I");
+            Vec::new()
+        });
+        assert!(Client::connect(&fake::config(port, "")).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn nonces_are_random_and_full_strength() {
+        let first = random_nonce().unwrap();
+        let second = random_nonce().unwrap();
+        assert_eq!(first.len(), 24);
+        assert_ne!(first, second);
+        assert_eq!(base64::decode(&first).unwrap().len(), 18);
+    }
+
     fn test_client() -> Client {
         Client::connect(&Config {
             host: "127.0.0.1".to_string(),
@@ -319,6 +665,7 @@ mod tests {
             database: "tiny".to_string(),
             timeout: Duration::from_secs(5),
             allow_cleartext: false,
+            allow_md5: false,
         })
         .unwrap()
     }

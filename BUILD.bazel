@@ -5,7 +5,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "postgres",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//:crypto",
+    ],
 )
 
 rattle_test(
@@ -17,5 +20,8 @@ rattle_test(
 rattle_library(
     name = "postgres_unproved",
     proved = False,
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//:crypto",
+    ],
 )

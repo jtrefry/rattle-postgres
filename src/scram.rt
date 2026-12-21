@@ -1,35 +1,54 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! SCRAM-SHA-256 client for PostgreSQL.
+//! SCRAM-SHA-256 client for PostgreSQL (RFC 5802, RFC 7677).
+//!
+//! Rattle has no TLS, so the server's final signature is the only proof the
+//! client reached the real server. The caller must not treat the login as
+//! done until `verify_server_final` has succeeded; `verified` reports it.
 
 use crate::base64;
 use crate::error::Error;
-use crate::sha256::{hmac_sha256, pbkdf2_sha256, sha256};
+use crypto::{hmac_sha256, pbkdf2_sha256, sha256, zeroize, HmacSha256, DIGEST_LEN};
+
+/// Fewest PBKDF2 rounds accepted from a server. RFC 7677 asks for at least
+/// 4096, which is also PostgreSQL's default. A server, or anyone pretending
+/// to be one, that asks for fewer would make a captured proof cheap to crack.
+pub const MIN_ROUNDS: u32 = 4096;
+
+/// Most PBKDF2 rounds accepted, so a hostile server cannot stall the client.
+pub const MAX_ROUNDS: u32 = 1_000_000;
 
 /// Client state for one SCRAM handshake.
 pub struct ScramClient {
-    password: String,
+    password: Vec<u8>,
     client_nonce: String,
     client_first_bare: String,
     auth_message: String,
-    salted: [u8; 32],
+    salted: [u8; DIGEST_LEN],
+    verified: bool,
 }
 
 impl ScramClient {
-    /// Start a handshake with `password` and `nonce`.
+    /// Start a handshake with `password` and `nonce`. PostgreSQL takes the
+    /// role from the startup message, so the SCRAM user name is empty.
     pub fn new(password: &str, nonce: &str) -> ScramClient {
-        let client_first_bare = format!("n=,r={nonce}");
+        ScramClient::start(password, nonce, "")
+    }
+
+    fn start(password: &str, nonce: &str, user: &str) -> ScramClient {
         ScramClient {
-            password: password.to_string(),
+            password: password.as_bytes().to_vec(),
             client_nonce: nonce.to_string(),
-            client_first_bare,
+            client_first_bare: format!("n={user},r={nonce}"),
             auth_message: String::new(),
-            salted: [0u8; 32],
+            salted: [0u8; DIGEST_LEN],
+            verified: false,
         }
     }
 
-    /// SASL initial response, including the GS2 header.
+    /// SASL initial response, including the GS2 header. `n,,` says the
+    /// client does not support channel binding, which needs TLS.
     pub fn client_first(&self) -> String {
         format!("n,,{}", self.client_first_bare)
     }
@@ -37,48 +56,90 @@ impl ScramClient {
     /// Build the client-final message from the server-first payload.
     /// The salted password and auth message are kept for the server check.
     pub fn client_final(&mut self, server_first: &str) -> Result<String, Error> {
+        if !self.auth_message.is_empty() {
+            return Err(Error::Auth("scram state"));
+        }
+        // RFC 5802 section 5.1: a mandatory extension the client does not
+        // know must fail the exchange.
+        if server_first.starts_with("m=") {
+            return Err(Error::Auth("scram extension"));
+        }
         let nonce = field(server_first, "r")?;
-        if !nonce.starts_with(&self.client_nonce) {
+        // The server must keep the client's nonce and add its own.
+        if !nonce.starts_with(&self.client_nonce) || nonce.len() <= self.client_nonce.len() {
             return Err(Error::Auth("scram nonce"));
         }
         let salt = base64::decode(field(server_first, "s")?).map_err(|_| Error::Auth("scram salt"))?;
+        if salt.is_empty() {
+            return Err(Error::Auth("scram salt"));
+        }
         let rounds: u32 = field(server_first, "i")?
             .parse()
             .map_err(|_| Error::Auth("scram rounds"))?;
+        if rounds < MIN_ROUNDS || rounds > MAX_ROUNDS {
+            return Err(Error::Auth("scram rounds out of range"));
+        }
         let client_final_bare = format!("c=biws,r={nonce}");
-        self.auth_message = format!(
+        let auth_message = format!(
             "{},{},{}",
             self.client_first_bare, server_first, client_final_bare
         );
-        self.salted = pbkdf2_sha256(self.password.as_bytes(), &salt, rounds);
-        let client_key = hmac_sha256(&self.salted, b"Client Key");
-        let stored_key = sha256(&client_key);
-        let client_signature = hmac_sha256(&stored_key, self.auth_message.as_bytes());
-        let mut proof = [0u8; 32];
-        for index in 0..32 {
+        pbkdf2_sha256(&self.password, &salt, rounds, &mut self.salted)
+            .map_err(|_| Error::Auth("scram rounds"))?;
+        let mut client_key = hmac_sha256(&self.salted, b"Client Key");
+        let mut stored_key = sha256(&client_key);
+        let mut client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
+        let mut proof = [0u8; DIGEST_LEN];
+        for index in 0..DIGEST_LEN {
             proof[index] = client_key[index] ^ client_signature[index];
         }
-        Ok(format!("{client_final_bare},p={}", base64::encode(&proof)))
+        let message = format!("{client_final_bare},p={}", base64::encode(&proof));
+        zeroize(&mut client_key);
+        zeroize(&mut stored_key);
+        zeroize(&mut client_signature);
+        zeroize(&mut proof);
+        self.auth_message = auth_message;
+        Ok(message)
     }
 
-    /// Check the server-final verifier.
-    pub fn verify_server_final(&self, server_final: &str) -> Result<(), Error> {
-        if self.auth_message.is_empty() {
+    /// Check the server-final verifier, in constant time.
+    pub fn verify_server_final(&mut self, server_final: &str) -> Result<(), Error> {
+        if self.auth_message.is_empty() || self.verified {
             return Err(Error::Auth("scram state"));
         }
-        let server_key = hmac_sha256(&self.salted, b"Server Key");
-        let signature = hmac_sha256(&server_key, self.auth_message.as_bytes());
-        let expected = base64::encode(&signature);
-        if field(server_final, "v")? != expected {
+        if field(server_final, "e").is_ok() {
+            return Err(Error::Auth("scram server error"));
+        }
+        let signature = base64::decode(field(server_final, "v")?)
+            .map_err(|_| Error::Auth("scram server signature"))?;
+        let mut server_key = hmac_sha256(&self.salted, b"Server Key");
+        let mut mac = HmacSha256::new(&server_key);
+        zeroize(&mut server_key);
+        mac.update(self.auth_message.as_bytes());
+        if !mac.verify(&signature) {
             return Err(Error::Auth("scram server signature"));
         }
+        self.verified = true;
+        zeroize(&mut self.salted);
         Ok(())
+    }
+
+    /// True once the server's signature has been checked.
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+}
+
+impl Drop for ScramClient {
+    fn drop(&mut self) {
+        zeroize(&mut self.password);
+        zeroize(&mut self.salted);
     }
 }
 
 fn field<'a>(message: &'a str, name: &str) -> Result<&'a str, Error> {
     for part in message.split(',') {
-        if let Some(value) = part.strip_prefix(&format!("{name}=")) {
+        if let Some(value) = part.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) {
             return Ok(value);
         }
     }
@@ -89,9 +150,119 @@ fn field<'a>(message: &'a str, name: &str) -> Result<&'a str, Error> {
 mod tests {
     use super::*;
 
+    // RFC 7677 section 3.
+    const CLIENT_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+    const SERVER_FIRST: &str =
+        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    const CLIENT_FINAL_BARE: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+    const RFC_PROOF: &str = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    const RFC_SIGNATURE: &str = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+    // The same exchange with PostgreSQL's empty user name, computed with
+    // Python's hashlib and hmac after they reproduced the RFC values above.
+    const PG_PROOF: &str = "qvT2SWdEH5Q06albL+hjSYuUhCG7VndFyzIb7CK4n9k=";
+    const PG_SIGNATURE: &str = "3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=";
+
+    fn client() -> ScramClient {
+        ScramClient::new("pencil", CLIENT_NONCE)
+    }
+
     #[test]
     fn client_first_uses_the_gs2_header() {
-        let client = ScramClient::new("pencil", "rOprNGfwEbeRWgbNEkqO");
-        assert_eq!(client.client_first(), "n,,n=,r=rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(client().client_first(), "n,,n=,r=rOprNGfwEbeRWgbNEkqO");
+    }
+
+    #[test]
+    fn rfc7677_exchange() {
+        let mut scram = ScramClient::start("pencil", CLIENT_NONCE, "user");
+        assert_eq!(scram.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+        let message = scram.client_final(SERVER_FIRST).unwrap();
+        assert_eq!(message, format!("{CLIENT_FINAL_BARE},p={RFC_PROOF}"));
+        assert!(!scram.verified());
+        scram.verify_server_final(&format!("v={RFC_SIGNATURE}")).unwrap();
+        assert!(scram.verified());
+    }
+
+    #[test]
+    fn postgres_exchange() {
+        let mut scram = client();
+        let message = scram.client_final(SERVER_FIRST).unwrap();
+        assert_eq!(message, format!("{CLIENT_FINAL_BARE},p={PG_PROOF}"));
+        scram.verify_server_final(&format!("v={PG_SIGNATURE}")).unwrap();
+        assert!(scram.verified());
+    }
+
+    #[test]
+    fn a_wrong_server_signature_is_refused() {
+        let mut bytes = base64::decode(PG_SIGNATURE).unwrap();
+        bytes[31] ^= 1;
+        let wrong = [
+            format!("v={}", base64::encode(&bytes)),
+            format!("v={}", base64::encode(&bytes[..16])),
+            "v=".to_string(),
+            format!("v={RFC_SIGNATURE}"),
+            format!("e=invalid-proof,v={PG_SIGNATURE}"),
+            "x=1".to_string(),
+        ];
+        for server_final in wrong.iter() {
+            let mut scram = client();
+            scram.client_final(SERVER_FIRST).unwrap();
+            assert!(scram.verify_server_final(server_final).is_err(), "accepted {server_final}");
+            assert!(!scram.verified());
+        }
+    }
+
+    #[test]
+    fn verify_before_client_final_is_refused() {
+        assert!(client().verify_server_final(&format!("v={PG_SIGNATURE}")).is_err());
+    }
+
+    #[test]
+    fn verify_twice_is_refused() {
+        let mut scram = client();
+        scram.client_final(SERVER_FIRST).unwrap();
+        scram.verify_server_final(&format!("v={PG_SIGNATURE}")).unwrap();
+        let error = scram.verify_server_final(&format!("v={PG_SIGNATURE}")).unwrap_err();
+        assert!(error.to_string().contains("scram state"), "{error}");
+    }
+
+    #[test]
+    fn hostile_server_first_messages_are_refused() {
+        let cases = [
+            // Rounds below the floor and above the cap.
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4095",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1000001",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=-1",
+            // A nonce the server did not extend, or that drops the client's.
+            "r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            "r=someone-else,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            "r=someone-else-with-a-nonce-longer-than-ours,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            // An empty or broken salt.
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=***,i=4096",
+            // A mandatory extension, and missing fields.
+            "m=ext,r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqO%x,i=4096",
+            "r=rOprNGfwEbeRWgbNEkqO%x,s=W22ZaJ0SNY7soEsUEjb6gQ==",
+        ];
+        for case in cases.iter() {
+            assert!(client().client_final(case).is_err(), "accepted {case}");
+        }
+    }
+
+    #[test]
+    fn field_names_must_match_exactly() {
+        assert!(field("rr=x,s=y", "r").is_err());
+        assert_eq!(field("rr=x,r=z", "r").unwrap(), "z");
+    }
+
+    #[test]
+    fn a_second_client_final_is_refused() {
+        let mut scram = client();
+        scram.client_final(SERVER_FIRST).unwrap();
+        assert!(scram.client_final(SERVER_FIRST).is_err());
     }
 }
