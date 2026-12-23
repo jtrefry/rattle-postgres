@@ -477,7 +477,8 @@ mod tests {
             let mut packet = vec![tag];
             packet.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
             packet.extend_from_slice(payload);
-            stream.write_all(&packet).unwrap();
+            // The client hangs up as soon as it refuses, perhaps before this.
+            let _ = stream.write_all(&packet);
         }
 
         pub(super) fn auth(stream: &mut TcpStream, code: i32, rest: &[u8]) {
