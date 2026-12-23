@@ -37,14 +37,16 @@ pub fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
         return Err("base64 length");
     }
     let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let c0 = decode_char(bytes[index])?;
-        let c1 = decode_char(bytes[index + 1])?;
-        let pad2 = bytes[index + 2] == b'=';
-        let pad3 = bytes[index + 3] == b'=';
-        let c2 = if pad2 { 0 } else { decode_char(bytes[index + 2])? };
-        let c3 = if pad3 { 0 } else { decode_char(bytes[index + 3])? };
+    for four in bytes.chunks_exact(4) {
+        let [first, second, third, fourth] = four else {
+            return Err("base64 length");
+        };
+        let pad2 = *third == b'=';
+        let pad3 = *fourth == b'=';
+        let c0 = decode_char(*first)?;
+        let c1 = decode_char(*second)?;
+        let c2 = if pad2 { 0 } else { decode_char(*third)? };
+        let c3 = if pad3 { 0 } else { decode_char(*fourth)? };
         out.push((c0 << 2) | (c1 >> 4));
         if !pad2 {
             out.push((c1 << 4) | (c2 >> 2));
@@ -52,7 +54,6 @@ pub fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
         if !pad3 {
             out.push((c2 << 6) | c3);
         }
-        index += 4;
     }
     Ok(out)
 }

@@ -8,6 +8,7 @@
 //! [`bind_params`] still quotes them into the text for older callers.
 
 #![dialect(Rust)]
+#![never_panics]
 
 mod base64;
 mod client;

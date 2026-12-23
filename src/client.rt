@@ -183,10 +183,7 @@ impl Client {
                         }
                         5 if !config.allow_md5 => return Err(Error::Auth("md5 password auth is disabled")),
                         5 => {
-                            if message.payload.len() < 8 {
-                                return Err(Error::Auth("md5 salt"));
-                            }
-                            let salt = &message.payload[4..8];
+                            let salt = message.payload.get(4..8).ok_or(Error::Auth("md5 salt"))?;
                             write_password(writer, &md5_password(&config.user, &config.password, salt))?;
                             weak_sent = true;
                         }
@@ -194,7 +191,7 @@ impl Client {
                             if started {
                                 return Err(Error::Auth("auth method changed"));
                             }
-                            if !offers_scram_sha_256(&message.payload[4..]) {
+                            if !offers_scram_sha_256(message.payload.get(4..).unwrap_or(&[])) {
                                 return Err(Error::Auth("server does not offer SCRAM-SHA-256"));
                             }
                             let nonce = random_nonce()?;
@@ -204,14 +201,14 @@ impl Client {
                         }
                         11 => {
                             let client = scram.as_mut().ok_or(Error::Auth("scram state"))?;
-                            let server_first = String::from_utf8(message.payload[4..].to_vec())
+                            let server_first = String::from_utf8(message.payload.get(4..).unwrap_or(&[]).to_vec())
                                 .map_err(|_| Error::Auth("scram text"))?;
                             let final_message = client.client_final(&server_first)?;
                             crate::message::write_message(writer, b'p', final_message.as_bytes())?;
                         }
                         12 => {
                             let client = scram.as_mut().ok_or(Error::Auth("scram state"))?;
-                            let server_final = String::from_utf8(message.payload[4..].to_vec())
+                            let server_final = String::from_utf8(message.payload.get(4..).unwrap_or(&[]).to_vec())
                                 .map_err(|_| Error::Auth("scram text"))?;
                             client.verify_server_final(&server_final)?;
                         }
@@ -250,16 +247,16 @@ fn parse_data_row(payload: &[u8]) -> Result<Row, Error> {
     if count < 0 {
         return Err(Error::Protocol("column count"));
     }
-    let mut offset = 2;
+    let mut offset = 2usize;
     let mut values = Vec::new();
     for _ in 0..count {
         let len = read_i32(payload, offset)?;
-        offset += 4;
+        offset = offset.saturating_add(4);
         if len < 0 {
             values.push(None);
             continue;
         }
-        let end = offset + len as usize;
+        let end = offset.saturating_add(len as usize);
         let bytes = payload
             .get(offset..end)
             .ok_or(Error::Protocol("short column"))?;
@@ -318,31 +315,24 @@ pub fn quote_literal(value: &str) -> String {
 /// Text inside a bound value is never scanned again, so a value that holds
 /// `$1` stays a plain literal. Placeholders past `params.len()` stay as written.
 pub fn bind_params(sql: &str, params: &[&str]) -> String {
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
-    let mut copied = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'$' {
-            index += 1;
-            continue;
+    let mut parts = sql.split('$');
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        let (number, rest) = part.split_at_checked(digits).unwrap_or(("", part));
+        let index = number.parse::<usize>().ok().and_then(|number| number.checked_sub(1));
+        match index.and_then(|index| params.get(index)) {
+            Some(value) => {
+                out.push_str(&quote_literal(value));
+                out.push_str(rest);
+            }
+            None => {
+                out.push('$');
+                out.push_str(part);
+            }
         }
-        let mut end = index + 1;
-        let mut number = 0usize;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            number = number
-                .saturating_mul(10)
-                .saturating_add(usize::from(bytes[end] - b'0'));
-            end += 1;
-        }
-        if number >= 1 && number <= params.len() {
-            out.push_str(&sql[copied..index]);
-            out.push_str(&quote_literal(params[number - 1]));
-            copied = end;
-        }
-        index = end;
     }
-    out.push_str(&sql[copied..]);
     out
 }
 

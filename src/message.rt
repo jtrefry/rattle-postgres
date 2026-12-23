@@ -137,15 +137,10 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Backend, Error> {
 
 /// Read a 32-bit big-endian integer from `payload` at `offset`.
 pub fn read_i32(payload: &[u8], offset: usize) -> Result<i32, Error> {
-    if payload.len() < offset + 4 {
-        return Err(Error::Protocol("short integer"));
+    match payload.get(offset..) {
+        Some([a, b, c, d, ..]) => Ok(i32::from_be_bytes([*a, *b, *c, *d])),
+        _ => Err(Error::Protocol("short integer")),
     }
-    Ok(i32::from_be_bytes([
-        payload[offset],
-        payload[offset + 1],
-        payload[offset + 2],
-        payload[offset + 3],
-    ]))
 }
 
 /// Read a C string from `payload` at `offset`. Returns the text and the next offset.
