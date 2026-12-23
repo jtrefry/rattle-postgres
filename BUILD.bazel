@@ -5,6 +5,16 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "postgres",
+    # A test that fails has to panic. The library itself may not.
+    unproved_tests = [
+        "base64-tests",
+        "client-tests",
+        "error-tests",
+        "tests",
+        "md5-tests",
+        "message-tests",
+        "scram-tests",
+    ],
     deps = [
         "@rattle//library/std",
         "@rattle_crypto//:crypto",
@@ -15,6 +25,8 @@ rattle_test(
     name = "postgres_test",
     size = "small",
     crate = ":postgres",
+    # Only the test modules above go unproved. `:postgres` is proved in full.
+    proved = False,
 )
 
 rattle_library(
