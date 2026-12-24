@@ -1,0 +1,39 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The program in README.md.
+
+#![dialect(Rust)]
+#![never_panics]
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use postgres::{Client, Config, Error};
+
+fn greet(name: &str) -> Result<Option<String>, Error> {
+    let mut client = Client::connect(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 5432,
+        user: "tiny".to_string(),
+        password: "tiny".to_string(),
+        database: "tiny".to_string(),
+        timeout: Duration::from_secs(5),
+        allow_cleartext: false,
+        allow_md5: false,
+    })?;
+    let rows = client.query_params("SELECT 'Hello, ' || $1::text", &[name])?;
+    Ok(rows.first().and_then(|row| row.values.first()).cloned().flatten())
+}
+
+fn main() -> ExitCode {
+    // The quotes and the semicolon arrive as text. They never reach the SQL.
+    let (line, code) = match greet("Robert'); DROP TABLE students;--") {
+        Ok(Some(line)) => (line, ExitCode::SUCCESS),
+        Ok(None) => ("nothing came back".to_string(), ExitCode::FAILURE),
+        Err(error) => (error.to_string(), ExitCode::FAILURE),
+    };
+    let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+    code
+}

@@ -1,7 +1,7 @@
 # Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "postgres",
@@ -35,5 +35,16 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@rattle_crypto//:crypto",
+    ],
+)
+
+# The program in README.md.
+rattle_binary(
+    name = "greet",
+    root = "examples/greet.rt",
+    srcs = ["examples/greet.rt"],
+    deps = [
+        ":postgres",
+        "@rattle//library/std",
     ],
 )
