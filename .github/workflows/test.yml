@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-crypto
-          ref: 8d83fb919db4ac107de4a68802b2699d77033d7f
+          ref: e17d8a58462a994178b60f2f9f5a7134466068c5
           path: rattle-crypto
 
       - name: Install Bazelisk
