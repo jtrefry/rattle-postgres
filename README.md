@@ -1,79 +1,127 @@
-# rattle-postgres
+<p align="center">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-postgres: PostgreSQL, with SCRAM login. Values travel apart from the SQL. The picture is of Jungle Venom, a green rattlesnake among ferns.">
+</p>
 
-PostgreSQL client over TCP for [Rattle](https://github.com/anthropics/rattle).
+<h1 align="center">rattle-postgres</h1>
 
-**Building an app?** This is one of the parts. Start with [Rattle Web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs: frameworks for building with AI, where the compiler checks the work.
+<p align="center">
+  <b>A PostgreSQL client for <a href="https://github.com/anthropics/rattle">Rattle</a> that keeps values out of the SQL, and makes the server prove itself.</b>
+</p>
 
-This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). Goals, architecture, and coding patterns live in that repository:
+<p align="center">
+  <a href="https://github.com/jtrefry/rattle-postgres/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-postgres/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
+  <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+</p>
 
-- [Architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md)
-- [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
-- [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
+<p align="center">
+  <a href="#an-example">Example</a> · <a href="#login">Login</a> · <a href="#reference">Reference</a> · <a href="#try-it">Try it</a>
+</p>
 
-This crate has no matching Axum crate. It speaks the PostgreSQL frontend protocol.
+Two mistakes let people into databases: a value that ends up inside the SQL, and a password handed to the wrong server. This client is built around both.
 
-## Public API
+**Building an app?** Start one level up, where more is done for you: [rattle-web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. They are frameworks for building with AI, where the compiler checks the work, and this library is one of their parts. Use it directly for something of your own.
 
-This slice covers:
-
-- `Config` with host, port, user, password, database, timeout, `allow_cleartext`, and `allow_md5`
-- `Client::connect` and `Client::query`
-- `Client::query_params` for `$1` text parameters sent apart from the SQL, through the extended query protocol
-- `Row` values as optional strings
-- `bind_params` and `quote_literal`, which quote `$1` text parameters into the SQL, kept for existing callers
-- SCRAM-SHA-256 authentication, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), and trust when no password is set. Cleartext and MD5 only when `Config` allows them
-- Backend messages capped at 8 MiB. A failed query drains until the session is ready again.
-
-## Query parameters
-
-Use `query_params` for any value that came from outside the program:
+## An example
 
 ```rust
-let rows = client.query_params("SELECT body FROM records WHERE id = $1", &[id])?;
+#![dialect(Rust)]
+#![never_panics]
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use postgres::{Client, Config, Error};
+
+fn greet(name: &str) -> Result<Option<String>, Error> {
+    let mut client = Client::connect(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 5432,
+        user: "tiny".to_string(),
+        password: "tiny".to_string(),
+        database: "tiny".to_string(),
+        timeout: Duration::from_secs(5),
+        allow_cleartext: false,
+        allow_md5: false,
+    })?;
+    let rows = client.query_params("SELECT 'Hello, ' || $1::text", &[name])?;
+    Ok(rows.first().and_then(|row| row.values.first()).cloned().flatten())
+}
+
+fn main() -> ExitCode {
+    // The quotes and the semicolon arrive as text. They never reach the SQL.
+    let (line, code) = match greet("Robert'); DROP TABLE students;--") {
+        Ok(Some(line)) => (line, ExitCode::SUCCESS),
+        Ok(None) => ("nothing came back".to_string(), ExitCode::FAILURE),
+        Err(error) => (error.to_string(), ExitCode::FAILURE),
+    };
+    let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+    code
+}
 ```
 
-It sends Parse, Bind, Execute, and Sync. Each value is a length-prefixed protocol field, so the server never reads it as SQL, whatever it holds. The server infers each parameter's type from the statement; cast where it cannot, as in `$1::int`. It runs one statement, refuses SQL that holds a NUL byte, and caps a call at `MAX_PARAMS` (32,767) values. After a server error, the session is ready for the next query.
+CI builds this program on every change, and the compiler proves that it cannot panic.
 
-`bind_params` quotes values into the SQL text instead. Its quoting is tested, but it depends on the server's `standard_conforming_strings` setting staying on. Move callers to `query_params`: the arguments are the same.
+## Values stay values
 
-## Login security
+Each `$1` in `query_params` is sent in a field of its own, beside the SQL. PostgreSQL never reads it as SQL, whatever it holds, so there is nothing to escape and nothing to forget.
 
-Rattle has no TLS, so anyone on the network path can pose as the server. With a password set, the client accepts a login only after the server proves it knows the password with a SCRAM-SHA-256 signature, checked in constant time. It refuses:
+- The server works out each value's type from the statement. Where it cannot, add a cast such as `$1::int`.
+- It runs one statement, refuses SQL that holds a NUL byte, and takes up to 32,767 values.
+- After an error from the server, the session is ready for the next query.
+
+`bind_params` puts quoted values into the SQL text instead. It is kept for older callers, and it is only safe while the server's `standard_conforming_strings` setting stays on. `query_params` takes the same arguments: use that.
+
+## Login
+
+Rattle has no TLS, so anyone on the network path can pose as the server. With a password set, a login counts only after the server proves that it knows the password too, with a SCRAM-SHA-256 signature. The client refuses:
 
 - a server that says the login worked without that proof, or that skips the final step
 - a switch to MD5 or cleartext, unless `Config` allows it, and any switch once SCRAM has started. A password is never sent for a refused method
-- fewer than 4,096 or more than 1,000,000 PBKDF2 rounds, a nonce the server did not extend, an empty salt, and unknown mandatory extensions
+- fewer than 4,096 or more than 1,000,000 PBKDF2 rounds, a nonce that the server did not extend, an empty salt, and unknown mandatory extensions
 
-Keep the database on loopback or a private network: queries and results still cross in the clear.
+## Reference
 
-## Clone
+| Take | To get |
+|---|---|
+| `Config` | Host, port, user, password, database, and a `timeout` for the connection and each read and write. `allow_cleartext` and `allow_md5` open the weaker logins |
+| `Client::connect(&config)` | A session. With no password it uses trust |
+| `client.query_params(sql, &[...])` | Rows, with values sent apart from the SQL |
+| `client.query(sql)` | Rows, for SQL with no values in it |
+| `Row` | `values`: each column as text, or `None` for `NULL` |
 
-Develop on x86-64 Linux. Sibling clones under one parent folder are the local Bazel layout:
+A message from the server is capped at 8 MiB.
 
+## Try it
+
+Rattle builds on x86-64 Linux. You need `git`, `curl`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`. The compiler and the libraries sit side by side in one folder:
+
+```sh
+mkdir rattle-dev && cd rattle-dev
+git clone https://github.com/anthropics/rattle
+git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+for name in crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
+
+# A prebuilt compiler, so you need not bootstrap it
+mkdir -p rattle/rattle/build
+curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
+chmod +x rattle/rattle/build/rattle
 ```
-git clone https://github.com/anthropics/rattle.git
-git clone https://github.com/jtrefry/rattle-crypto.git
-git clone https://github.com/jtrefry/rattle-postgres.git
-git clone https://github.com/jtrefry/rattle-tiny-api.git
+
+The program above needs PostgreSQL on `127.0.0.1:5432`, with the role, password, and database all named `tiny`. So do some of the tests:
+
+```sh
+cd rattle-postgres && bazel run //:greet
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle` and `rattle_crypto` at `../rattle-crypto`.
+The first build also checks the proofs of the standard library, which takes 10 minutes or more. Later builds reuse them.
 
-## Build and test
+## Use it in your app
 
-```
-bazel test //:postgres_test
-```
-
-A faster unproved build of the library:
-
-```
-bazel build //:postgres_unproved
-```
-
-The IO tests expect PostgreSQL on `127.0.0.1:5432` with role `tiny`, password `tiny`, and database `tiny`.
-
-## Use from another Bazel module
+Add this to `MODULE.bazel`, and `@rattle_postgres//:postgres` to the `deps` in `BUILD.bazel`:
 
 ```
 bazel_dep(name = "rattle_crypto")
@@ -91,12 +139,27 @@ local_path_override(
 
 Bazel only honors overrides in the root module, so list `rattle_crypto` too.
 
-Then depend on `@rattle_postgres//:postgres`.
+Rattle has no package registry, so an app names the folder of each library it uses.
 
-## Publishing
+## Read this before you ship
 
-Rattle has no official crate registry. Publish this library by tagging a GitHub release, such as `v0.1.0`. Consumers depend on that git revision with Bazel. Local builds use the sibling clone.
+- **Rattle is a research preview.** Anthropic says it is not security audited and should not be used in production. The same goes for this library.
+- **What is proved:** memory safety, and that no function here can panic, whatever it is given. The rest is tested, not proved. Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) says what its proofs rest on.
+- **Running out of memory** still ends the process.
+- **No TLS.** Queries and results cross the network in the clear, so keep the database on the same machine or a private network.
 
-## License
+## The family
 
-MIT License. See [LICENSE](LICENSE).
+| Repo | What it is |
+|---|---|
+| [rattle-web](https://github.com/jtrefry/rattle-web) | Websites and web apps: pages, sign-in, sessions, assets |
+| [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) | JSON APIs: keys, a store, OpenAPI |
+| [rattle-axum](https://github.com/jtrefry/rattle-axum) | The routes, extractors, WebSockets, and server under both |
+| [rattle-http](https://github.com/jtrefry/rattle-http), [rattle-json](https://github.com/jtrefry/rattle-json), [rattle-crypto](https://github.com/jtrefry/rattle-crypto), [rattle-postgres](https://github.com/jtrefry/rattle-postgres), [rattle-gzip](https://github.com/jtrefry/rattle-gzip) | The parts, each usable alone |
+| [rattle-trail](https://github.com/jtrefry/rattle-trail) | A multiplayer 3D game built on all of it |
+
+To work on this library, start with [AGENTS.md](AGENTS.md), and test with `bazel test //...`. The [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md) and [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md) are shared by the whole family.
+
+The snake at the top is Jungle Venom, one of the rare ones to be found in [Rattle Trail](https://github.com/jtrefry/rattle-trail).
+
+MIT License. See [LICENSE](LICENSE). An independent project, not affiliated with Anthropic.
