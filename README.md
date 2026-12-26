@@ -16,14 +16,26 @@
 </p>
 
 <p align="center">
-  <a href="#an-example">Example</a> · <a href="#login">Login</a> · <a href="#reference">Reference</a> · <a href="#try-it">Try it</a>
+  <a href="#the-design">The design</a> · <a href="#an-example">Example</a> · <a href="#what-is-included">What is included</a> · <a href="#add-it-to-your-app">Add it to your app</a> · <a href="https://github.com/jtrefry/rattle-framework">All libraries</a>
 </p>
 
-Two mistakes let people into databases: a value that ends up inside the SQL, and a password handed to the wrong server. This client is built around both.
+## The design
 
-**Building an app?** Start one level up, where more is done for you: [rattle-web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. They are frameworks for building with AI, where the compiler checks the work, and this library is one of their parts. Use it directly for something of your own.
+This library connects to a PostgreSQL database and runs your SQL. You write `$1` in the SQL where a value belongs, and pass the values separately.
+
+If you only want to save and load records, [rattle-store-postgres](https://github.com/jtrefry/rattle-store-postgres) is easier, and you do not need to write any SQL.
+
+**Building an app?** Start with a framework: [rattle-web](https://github.com/jtrefry/rattle-web) for websites, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. You can add this library to either one.
+
+## Why it is built this way
+
+If a program puts a visitor's text directly into an SQL command, the visitor can change what the command does. This is called SQL injection, and it is one of the oldest and most damaging security bugs. When values are sent separately, PostgreSQL never treats them as SQL, so there is nothing to escape and nothing to forget.
+
+The library also checks the server. Rattle does not support TLS yet, so another machine on the network could pretend to be your database. With a password, the library continues only after the server has proven that it knows the password too.
 
 ## An example
+
+This program sends the database a name that contains SQL.
 
 ```rust
 #![dialect(Rust)]
@@ -53,94 +65,50 @@ fn main() -> ExitCode {
 }
 ```
 
-CI builds this program on every change, and the compiler proves that it cannot panic.
+The database greets `Robert'); DROP TABLE students;--` by that name, and nothing is dropped. CI builds this program on every change, and the compiler proves that it cannot panic.
 
-## Values stay values
+## What is included
 
-Each `$1` in `query_params` is sent in a field of its own, beside the SQL. PostgreSQL never reads it as SQL, whatever it holds, so there is nothing to escape and nothing to forget.
-
-- The server works out each value's type from the statement. Where it cannot, add a cast such as `$1::int`.
-- It runs one statement, refuses SQL that holds a NUL byte, and takes up to 32,767 values.
-- After an error from the server, the session is ready for the next query.
-
-`bind_params` puts quoted values into the SQL text instead. It is kept for older callers, and it is only safe while the server's `standard_conforming_strings` setting stays on. `query_params` takes the same arguments: use that.
-
-## Login
-
-Rattle has no TLS, so anyone on the network path can pose as the server. With a password set, a login counts only after the server proves that it knows the password too, with a SCRAM-SHA-256 signature. The client refuses:
-
-- a server that says the login worked without that proof, or that skips the final step
-- a switch to MD5 or cleartext, unless `Config` allows it, and any switch once SCRAM has started. A password is never sent for a refused method
-- fewer than 4,096 or more than 1,000,000 PBKDF2 rounds, a nonce that the server did not extend, an empty salt, and unknown mandatory extensions
-
-## Reference
-
-| Take | To get |
+| Name | What it does |
 |---|---|
-| `Config` | Host, port, user, password, database, and a `timeout` for the connection and each read and write. `allow_cleartext` and `allow_md5` open the weaker logins |
-| `Config::from_env()` | The same from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` |
-| `Client::connect(&config)` | A session. With no password it uses trust |
-| `client.query_params(sql, &[...])` | Rows, with values sent apart from the SQL |
-| `client.query(sql)` | Rows, for SQL with no values in it |
-| `Row` | `values`: each column as text, or `None` for `NULL` |
+| `Config::from_env()` | Reads the usual settings from the environment: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` |
+| `Config` | The same settings, set in your code, and a `timeout` for connecting, reading and writing |
+| `Client::connect(&config)` | Connects to the database |
+| `client.query_params(sql, &[...])` | Runs SQL with values, and returns the rows |
+| `client.query(sql)` | Runs SQL that has no values in it |
+| `Row` | One row. `values` has each column as text, or `None` for `NULL` |
 
-A message from the server is capped at 8 MiB.
+## Good to know
 
-## See it in a live game
+- PostgreSQL works out the type of each value from your SQL. If it cannot, tell it the type, as in `$1::int`.
+- `query_params` runs one SQL statement at a time, with up to 32,767 values.
+- After an error from the database, you can keep using the connection.
+- A single message from the database can be up to 8 MiB.
+- Do not use `bind_params` in new code. It puts the values into the SQL text, and it is only safe if the server's `standard_conforming_strings` setting is on. It is still here for older programs.
 
-[![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
+## Signing in to the database
 
-**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. The game keeps its own records in files, and this library is here for apps that need a database. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
+The library uses SCRAM-SHA-256, PostgreSQL's standard way to check a password without sending it. It stops if the server:
 
-## Try it
+- says that the password is correct, but cannot prove that it knows the password
+- asks for the password unencrypted, or with the outdated MD5 method. You can allow these with `allow_cleartext` and `allow_md5`, but only do that on a network you trust
+- asks for settings that would make the password too easy to guess, or the check extremely slow
 
-Rattle builds on x86-64 Linux. You need `git`, `curl`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`. The compiler and the libraries sit side by side in one folder:
+If you do not set a password, the library connects only if the database does not ask for one.
 
-```sh
-mkdir rattle-dev && cd rattle-dev
-git clone https://github.com/anthropics/rattle
-git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
-for name in base crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
+## Add it to your app
 
-# A prebuilt compiler, so you need not bootstrap it
-mkdir -p rattle/rattle/build
-curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
-echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
-chmod +x rattle/rattle/build/rattle
-```
-
-The program above needs a PostgreSQL, and the environment says where it is. Some of the tests need one on `127.0.0.1:5432`, with the role, password, and database all named `tiny`:
-
-```sh
-cd rattle-postgres
-PGHOST=127.0.0.1 PGUSER=tiny PGPASSWORD=tiny PGDATABASE=tiny bazel run //:greet
-```
-
-The first build also checks the proofs of the standard library, which takes 10 minutes or more. Later builds reuse them.
-
-## Use it in your app
-
-In an app that [rattle-framework](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md) started, this is all:
+If you created your app with [rattle-framework](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md), run this in the app's folder:
 
 ```sh
 python3 libs/rattle-framework/scripts/app.py add postgres
 ```
 
-In any other, add this to `MODULE.bazel`, and `@rattle_postgres//:postgres` to the `deps` in `BUILD.bazel`:
+It also adds any other libraries that this one needs.
+
+If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_postgres//:postgres` to the `deps` in `BUILD.bazel`:
 
 ```
-bazel_dep(name = "rattle_base")
-local_path_override(
-    module_name = "rattle_base",
-    path = "../rattle-base",
-)
-
-bazel_dep(name = "rattle_crypto")
-local_path_override(
-    module_name = "rattle_crypto",
-    path = "../rattle-crypto",
-)
-
 bazel_dep(name = "rattle_postgres")
 local_path_override(
     module_name = "rattle_postgres",
@@ -148,22 +116,52 @@ local_path_override(
 )
 ```
 
-Bazel only honors overrides in the root module, so list `rattle_base` and `rattle_crypto` too.
+Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-base` and `rattle-crypto` in the same way.
 
-Rattle has no package registry, so an app names the folder of each library it uses.
+## Run the example yourself
 
-## Read this before you ship
+You need x86-64 Linux, `git`, `curl`, and [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`. Put the compiler and the libraries next to each other in one folder:
 
-- **Rattle is a research preview.** Anthropic says it is not security audited and should not be used in production. The same goes for this library.
-- **What is proved:** memory safety, and that no function here can panic, whatever it is given. The rest is tested, not proved. Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) says what its proofs rest on.
-- **Running out of memory** still ends the process.
-- **No TLS.** Queries and results cross the network in the clear, so keep the database on the same machine or a private network.
+```sh
+mkdir rattle-dev && cd rattle-dev
+git clone https://github.com/anthropics/rattle
+git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+for name in base crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
 
-## The family
+# Download the compiler, so that you do not have to build it
+mkdir -p rattle/rattle/build
+curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
+chmod +x rattle/rattle/build/rattle
+```
 
-This library is one of many small ones, each with one job, so that an app carries only what it uses. [rattle-framework](https://github.com/jtrefry/rattle-framework) has the goals, [every library](https://github.com/jtrefry/rattle-framework/blob/main/docs/dependencies.md) and how they fit together, and [what you can use today](https://github.com/jtrefry/rattle-framework/blob/main/docs/features.md). The showcase is [Rattle Trail](https://github.com/jtrefry/rattle-trail), a multiplayer 3D game: [play it now](https://rattletrail.com).
+The program above needs a PostgreSQL database. Some of the tests need one on `127.0.0.1:5432`, where the user, the password and the database are all named `tiny`:
 
-To work on this library, start with [AGENTS.md](AGENTS.md), and test with `bazel test //...`. The [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md) and [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md) are shared by the whole family.
+```sh
+cd rattle-postgres
+PGHOST=127.0.0.1 PGUSER=tiny PGPASSWORD=tiny PGDATABASE=tiny bazel run //:greet
+```
+
+The first build takes 10 minutes or more, because it also checks the proofs of Rattle's own library. Later builds are much faster.
+
+## See it in a real game
+
+[![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
+
+**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. The game keeps its own records in files, and this library is here for apps that need a database. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
+
+## Before you use it in production
+
+- **Rattle is a research preview.** Anthropic says that it has not been security audited and should not be used in production. The same is true of this library.
+- **Know what the proof covers.** The compiler proves that this library is memory safe and can never panic. It does not prove that the library does the right thing. We use tests for that. [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) explains what the proofs assume.
+- **Running out of memory** still stops the program.
+- **There is no TLS.** Your queries and their results are not encrypted, so keep the database on the same machine or on a private network.
+
+## More
+
+This is one of the small libraries that make up [rattle-framework](https://github.com/jtrefry/rattle-framework). Its documentation explains [the goals](https://github.com/jtrefry/rattle-framework/blob/main/docs/goals.md), [how the libraries fit together](https://github.com/jtrefry/rattle-framework/blob/main/docs/dependencies.md), and [every feature you can use today](https://github.com/jtrefry/rattle-framework/blob/main/docs/features.md).
+
+To work on this library, start with [AGENTS.md](AGENTS.md). Run the tests with `bazel test //...` on x86-64 Linux.
 
 The snake at the top is Jungle Venom, one of the rare ones to be found in [Rattle Trail](https://github.com/jtrefry/rattle-trail).
 
