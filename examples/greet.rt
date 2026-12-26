@@ -7,21 +7,12 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use postgres::{Client, Config, Error};
 
 fn greet(name: &str) -> Result<Option<String>, Error> {
-    let mut client = Client::connect(&Config {
-        host: "127.0.0.1".to_string(),
-        port: 5432,
-        user: "tiny".to_string(),
-        password: "tiny".to_string(),
-        database: "tiny".to_string(),
-        timeout: Duration::from_secs(5),
-        allow_cleartext: false,
-        allow_md5: false,
-    })?;
+    // PGHOST, PGUSER, PGPASSWORD and PGDATABASE say where it is.
+    let mut client = Client::connect(&Config::from_env()?)?;
     let rows = client.query_params("SELECT 'Hello, ' || $1::text", &[name])?;
     Ok(rows.first().and_then(|row| row.values.first()).cloned().flatten())
 }

@@ -10,12 +10,14 @@
 #![never_panics]
 
 mod client;
+mod config;
 mod error;
 mod md5;
 mod message;
 mod scram;
 
-pub use client::{bind_params, quote_literal, Client, Config, Row};
+pub use client::{bind_params, quote_literal, Client, Row};
+pub use config::Config;
 pub use error::Error;
 pub use message::MAX_PARAMS;
 
