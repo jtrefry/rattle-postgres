@@ -9,7 +9,6 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod base64;
 mod client;
 mod error;
 mod md5;

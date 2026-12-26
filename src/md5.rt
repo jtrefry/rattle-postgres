@@ -79,23 +79,12 @@ fn compress(state: &mut [u32; 4], chunk: &[u8]) {
     state[3] = state[3].wrapping_add(d);
 }
 
-/// Lowercase hex, as PostgreSQL's MD5 password reply needs.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn md5_abc_matches_the_known_digest() {
-        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(base::hex::encode(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
     }
 }

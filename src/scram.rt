@@ -6,9 +6,10 @@
 //! client reached the real server. The caller must not treat the login as
 //! done until `verify_server_final` has succeeded; `verified` reports it.
 
-use crate::base64;
-use crate::error::Error;
+use base::base64;
 use crypto::{hmac_sha256, pbkdf2_sha256, sha256, zeroize, HmacSha256, DIGEST_LEN};
+
+use crate::error::Error;
 
 /// Fewest PBKDF2 rounds accepted from a server. RFC 7677 asks for at least
 /// 4096, which is also PostgreSQL's default. A server, or anyone pretending
@@ -68,7 +69,7 @@ impl ScramClient {
         if !nonce.starts_with(&self.client_nonce) || nonce.len() <= self.client_nonce.len() {
             return Err(Error::Auth("scram nonce"));
         }
-        let salt = base64::decode(field(server_first, "s")?).map_err(|_| Error::Auth("scram salt"))?;
+        let salt = base64::decode(field(server_first, "s")?).ok_or(Error::Auth("scram salt"))?;
         if salt.is_empty() {
             return Err(Error::Auth("scram salt"));
         }
@@ -109,8 +110,7 @@ impl ScramClient {
         if field(server_final, "e").is_ok() {
             return Err(Error::Auth("scram server error"));
         }
-        let signature = base64::decode(field(server_final, "v")?)
-            .map_err(|_| Error::Auth("scram server signature"))?;
+        let signature = base64::decode(field(server_final, "v")?).ok_or(Error::Auth("scram server signature"))?;
         let mut server_key = hmac_sha256(&self.salted, b"Server Key");
         let mut mac = HmacSha256::new(&server_key);
         zeroize(&mut server_key);
