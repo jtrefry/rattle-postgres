@@ -7,6 +7,7 @@ rattle_library(
     # A test that fails has to panic. The library itself may not.
     unproved_tests = [
         "client-tests",
+        "config-tests",
         "error-tests",
         "tests",
         "md5-tests",

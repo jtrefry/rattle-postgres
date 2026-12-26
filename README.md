@@ -31,21 +31,12 @@ Two mistakes let people into databases: a value that ends up inside the SQL, and
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use postgres::{Client, Config, Error};
 
 fn greet(name: &str) -> Result<Option<String>, Error> {
-    let mut client = Client::connect(&Config {
-        host: "127.0.0.1".to_string(),
-        port: 5432,
-        user: "tiny".to_string(),
-        password: "tiny".to_string(),
-        database: "tiny".to_string(),
-        timeout: Duration::from_secs(5),
-        allow_cleartext: false,
-        allow_md5: false,
-    })?;
+    // PGHOST, PGUSER, PGPASSWORD and PGDATABASE say where it is.
+    let mut client = Client::connect(&Config::from_env()?)?;
     let rows = client.query_params("SELECT 'Hello, ' || $1::text", &[name])?;
     Ok(rows.first().and_then(|row| row.values.first()).cloned().flatten())
 }
@@ -87,6 +78,7 @@ Rattle has no TLS, so anyone on the network path can pose as the server. With a 
 | Take | To get |
 |---|---|
 | `Config` | Host, port, user, password, database, and a `timeout` for the connection and each read and write. `allow_cleartext` and `allow_md5` open the weaker logins |
+| `Config::from_env()` | The same from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` |
 | `Client::connect(&config)` | A session. With no password it uses trust |
 | `client.query_params(sql, &[...])` | Rows, with values sent apart from the SQL |
 | `client.query(sql)` | Rows, for SQL with no values in it |
@@ -117,10 +109,11 @@ echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/r
 chmod +x rattle/rattle/build/rattle
 ```
 
-The program above needs PostgreSQL on `127.0.0.1:5432`, with the role, password, and database all named `tiny`. So do some of the tests:
+The program above needs a PostgreSQL, and the environment says where it is. Some of the tests need one on `127.0.0.1:5432`, with the role, password, and database all named `tiny`:
 
 ```sh
-cd rattle-postgres && bazel run //:greet
+cd rattle-postgres
+PGHOST=127.0.0.1 PGUSER=tiny PGPASSWORD=tiny PGDATABASE=tiny bazel run //:greet
 ```
 
 The first build also checks the proofs of the standard library, which takes 10 minutes or more. Later builds reuse them.

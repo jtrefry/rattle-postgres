@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+
+//! Where the database is, and how to sign in.
+
+use std::env;
+use std::io;
+use std::time::Duration;
+
+/// Connection settings.
+///
+/// It cannot be printed, so that no log ever shows the password.
+#[derive(Clone)]
+pub struct Config {
+    /// Host name or address.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Role name.
+    pub user: String,
+    /// Password. Empty for trust auth. When set, the server must prove it
+    /// knows the password, through SCRAM, before the login counts.
+    pub password: String,
+    /// Database name.
+    pub database: String,
+    /// Bound on connect and on each socket read and write.
+    pub timeout: Duration,
+    /// Allow cleartext password auth. Rattle has no TLS, so a cleartext
+    /// password crosses the network as typed. Leave this off unless the
+    /// database is on loopback or a trusted private link.
+    pub allow_cleartext: bool,
+    /// Allow MD5 password auth. The reply is a salted MD5 of the password,
+    /// which can be cracked offline, and the server proves nothing. Leave
+    /// this off unless the database is on loopback or a trusted private link.
+    pub allow_md5: bool,
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl Config {
+    /// The settings in the environment, under the names that every PostgreSQL
+    /// program uses: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
+    /// `PGDATABASE`. All but the port must be set, so that a forgotten one is
+    /// never a weak default. A connection and each answer may take 10 seconds.
+    ///
+    /// If `PGSSLMODE` asks for TLS, this is an error: there is none here, and
+    /// going on without it would be the wrong surprise.
+    pub fn from_env() -> io::Result<Config> {
+        Config::read(|name| env::var(name).ok())
+    }
+
+    fn read<F: Fn(&str) -> Option<String>>(get: F) -> io::Result<Config> {
+        let need = |name: &str| get(name).ok_or_else(|| invalid(format!("{name} is not set")));
+        if get("PGSSLMODE").is_some_and(|mode| mode == "require" || mode == "verify-ca" || mode == "verify-full") {
+            return Err(invalid("PGSSLMODE asks for TLS, and this client has none".to_string()));
+        }
+        let port = match get("PGPORT").filter(|port| !port.is_empty()) {
+            Some(port) => port.parse::<u16>().map_err(|_| invalid("PGPORT is not a port".to_string()))?,
+            None => 5432,
+        };
+        Ok(Config {
+            host: need("PGHOST")?,
+            port,
+            user: need("PGUSER")?,
+            password: need("PGPASSWORD")?,
+            database: need("PGDATABASE")?,
+            timeout: Duration::from_secs(10),
+            allow_cleartext: false,
+            allow_md5: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [(&str, &str); 4] = [("PGHOST", "db.test"), ("PGUSER", "app"), ("PGPASSWORD", "secret"), ("PGDATABASE", "notes")];
+
+    fn read(all: &[(&str, &str)]) -> io::Result<Config> {
+        Config::read(|name| all.iter().find(|(other, _)| *other == name).map(|(_, value)| value.to_string()))
+    }
+
+    #[test]
+    fn the_usual_names_are_read() {
+        let config = read(&ALL).unwrap();
+        assert_eq!((config.host.as_str(), config.port, config.user.as_str()), ("db.test", 5432, "app"));
+        assert_eq!((config.password.as_str(), config.database.as_str()), ("secret", "notes"));
+        assert!(!config.allow_cleartext && !config.allow_md5);
+        assert_eq!(read(&[&ALL[..], &[("PGPORT", "5433")]].concat()).unwrap().port, 5433);
+        assert_eq!(read(&[&ALL[..], &[("PGPORT", ""), ("PGSSLMODE", "prefer")]].concat()).unwrap().port, 5432);
+    }
+
+    #[test]
+    fn a_forgotten_or_wrong_setting_is_an_error_without_the_password() {
+        for index in 0..ALL.len() {
+            let mut some = ALL.to_vec();
+            let (name, _) = some.remove(index);
+            assert_eq!(format!("{}", read(&some).err().unwrap()), format!("{name} is not set"));
+        }
+        for (name, value) in [("PGPORT", "x"), ("PGPORT", "70000"), ("PGSSLMODE", "require"), ("PGSSLMODE", "verify-ca"), ("PGSSLMODE", "verify-full")] {
+            let error = read(&[&ALL[..], &[(name, value)]].concat()).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let shown = format!("{error}");
+            assert!(shown.contains(name) && !shown.contains("secret"), "{shown}");
+        }
+    }
+}
