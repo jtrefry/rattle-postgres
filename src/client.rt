@@ -2,14 +2,14 @@
 
 //! PostgreSQL TCP client.
 
-use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::base64;
+use base::{base64, hex, random_bytes};
+
 use crate::error::Error;
-use crate::md5::{hex, md5};
+use crate::md5::md5;
 use crate::message::{
     read_cstr, read_i32, read_message, write_extended_query, write_password, write_query,
     write_startup,
@@ -287,21 +287,16 @@ fn error_text(payload: &[u8]) -> String {
 }
 
 fn md5_password(user: &str, password: &str, salt: &[u8]) -> String {
-    let inner = hex(&md5(format!("{password}{user}").as_bytes()));
+    let inner = hex::encode(&md5(format!("{password}{user}").as_bytes()));
     let mut outer = inner.into_bytes();
     outer.extend_from_slice(salt);
-    format!("md5{}", hex(&md5(&outer)))
+    format!("md5{}", hex::encode(&md5(&outer)))
 }
 
-/// 18 random bytes from the kernel, as printable SCRAM nonce text.
+/// 18 random bytes, as printable SCRAM nonce text.
 fn random_nonce() -> Result<String, Error> {
-    let mut file = File::open("/dev/urandom")?;
-    let mut bytes = [0u8; 18];
-    file.read_exact(&mut bytes)?;
-    // Standard base64 of 18 bytes has no padding, and its `+` and `/` are
-    // valid nonce characters, so it needs no rewriting. The old rewrite
-    // mapped `+` to `A` and `/` to `B`, which cut the nonce's entropy.
-    Ok(base64::encode(&bytes))
+    // Base64 of 18 bytes has no padding, and `+` and `/` may be in a nonce.
+    Ok(base64::encode(&random_bytes::<18>()?))
 }
 
 /// Escape a text value as a SQL literal.

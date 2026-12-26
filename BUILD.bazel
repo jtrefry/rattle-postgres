@@ -6,7 +6,6 @@ rattle_library(
     name = "postgres",
     # A test that fails has to panic. The library itself may not.
     unproved_tests = [
-        "base64-tests",
         "client-tests",
         "error-tests",
         "tests",
@@ -16,6 +15,7 @@ rattle_library(
     ],
     deps = [
         "@rattle//library/std",
+        "@rattle_base//:base",
         "@rattle_crypto//:crypto",
     ],
 )
@@ -33,6 +33,7 @@ rattle_library(
     proved = False,
     deps = [
         "@rattle//library/std",
+        "@rattle_base//:base",
         "@rattle_crypto//:crypto",
     ],
 )

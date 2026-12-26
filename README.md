@@ -108,7 +108,7 @@ Rattle builds on x86-64 Linux. You need `git`, `curl`, and [Bazelisk](https://gi
 mkdir rattle-dev && cd rattle-dev
 git clone https://github.com/anthropics/rattle
 git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
-for name in crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
+for name in base crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
 
 # A prebuilt compiler, so you need not bootstrap it
 mkdir -p rattle/rattle/build
@@ -130,6 +130,12 @@ The first build also checks the proofs of the standard library, which takes 10 m
 Add this to `MODULE.bazel`, and `@rattle_postgres//:postgres` to the `deps` in `BUILD.bazel`:
 
 ```
+bazel_dep(name = "rattle_base")
+local_path_override(
+    module_name = "rattle_base",
+    path = "../rattle-base",
+)
+
 bazel_dep(name = "rattle_crypto")
 local_path_override(
     module_name = "rattle_crypto",
@@ -143,7 +149,7 @@ local_path_override(
 )
 ```
 
-Bazel only honors overrides in the root module, so list `rattle_crypto` too.
+Bazel only honors overrides in the root module, so list `rattle_base` and `rattle_crypto` too.
 
 Rattle has no package registry, so an app names the folder of each library it uses.
 
