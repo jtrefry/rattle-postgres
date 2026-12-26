@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-module(name = "rattle_postgres")
+module(name = "rattle_framework_postgres")
 
 bazel_dep(name = "rattle")
 
@@ -9,16 +9,16 @@ local_path_override(
     path = "../rattle/rattle",
 )
 
-bazel_dep(name = "rattle_crypto")
+bazel_dep(name = "rattle_framework_crypto")
 
 local_path_override(
-    module_name = "rattle_crypto",
+    module_name = "rattle_framework_crypto",
     path = "../rattle-crypto",
 )
 
-bazel_dep(name = "rattle_base")
+bazel_dep(name = "rattle_framework_base")
 
 local_path_override(
-    module_name = "rattle_base",
+    module_name = "rattle_framework_base",
     path = "../rattle-base",
 )
