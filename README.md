@@ -106,12 +106,12 @@ python3 libs/rattle-framework/scripts/app.py add postgres
 
 It also adds any other libraries that this one needs.
 
-If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_postgres//:postgres` to the `deps` in `BUILD.bazel`:
+If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_framework_postgres//:postgres` to the `deps` in `BUILD.bazel`:
 
 ```
-bazel_dep(name = "rattle_postgres")
+bazel_dep(name = "rattle_framework_postgres")
 local_path_override(
-    module_name = "rattle_postgres",
+    module_name = "rattle_framework_postgres",
     path = "../rattle-postgres",
 )
 ```
