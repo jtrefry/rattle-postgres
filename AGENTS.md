@@ -8,5 +8,5 @@
 - Use the Rust dialect and Bazel. Start each file with `SPDX-License-Identifier: MIT`. Put no copyright notice of our own on anything, and keep every notice of an outside project.
 - Return `Result` from connect, IO, and query.
 - Write unit tests and IO tests. A change is done when `bazel test` passes.
-- Point the README at [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api).
+- Point the README at [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api).
 - Local Bazel builds use sibling clones under the parent folder. Publish with a git tag.
