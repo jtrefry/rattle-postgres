@@ -9,14 +9,14 @@ local_path_override(
     path = "../rattle/rattle",
 )
 
-bazel_dep(name = "rattle_framework_crypto")
+bazel_dep(name = "rattle_framework_crypto", version = "0.3.0")
 
 local_path_override(
     module_name = "rattle_framework_crypto",
     path = "../rattle-framework-crypto",
 )
 
-bazel_dep(name = "rattle_framework_base")
+bazel_dep(name = "rattle_framework_base", version = "0.3.0")
 
 local_path_override(
     module_name = "rattle_framework_base",
