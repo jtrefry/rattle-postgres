@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-postgres: A PostgreSQL client that stops SQL injection. The picture is of Jungle Venom, a green rattlesnake among ferns.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-framework-postgres: A PostgreSQL client that stops SQL injection. The picture is of Jungle Venom, a green rattlesnake among ferns.">
 </p>
 
-<h1 align="center">rattle-postgres</h1>
+<h1 align="center">rattle-framework-postgres</h1>
 
 <p align="center">
   <b>A PostgreSQL client for <a href="https://github.com/anthropics/rattle">Rattle</a> that protects you from SQL injection.</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jtrefry/rattle-postgres/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-postgres/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/jtrefry/rattle-framework-postgres/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-framework-postgres/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
   <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
   <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
@@ -23,9 +23,9 @@
 
 This library connects to a PostgreSQL database and runs your SQL. You write `$1` in the SQL where a value belongs, and pass the values separately.
 
-If you only want to save and load records, [rattle-store-postgres](https://github.com/jtrefry/rattle-store-postgres) is easier, and you do not need to write any SQL.
+If you only want to save and load records, [rattle-framework-store-postgres](https://github.com/jtrefry/rattle-framework-store-postgres) is easier, and you do not need to write any SQL.
 
-**Building an app?** Start with a framework: [rattle-web](https://github.com/jtrefry/rattle-web) for websites, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. You can add this library to either one.
+**Building an app?** Start with a framework: [rattle-framework-web](https://github.com/jtrefry/rattle-framework-web) for websites, or [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api) for JSON APIs. You can add this library to either one.
 
 ## Why it is built this way
 
@@ -112,11 +112,11 @@ If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_fra
 bazel_dep(name = "rattle_framework_postgres")
 local_path_override(
     module_name = "rattle_framework_postgres",
-    path = "../rattle-postgres",
+    path = "../rattle-framework-postgres",
 )
 ```
 
-Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-base` and `rattle-crypto` in the same way.
+Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-framework-base` and `rattle-framework-crypto` in the same way.
 
 ## Run the example yourself
 
@@ -126,11 +126,11 @@ You need x86-64 Linux, `git`, `curl`, and [Bazelisk](https://github.com/bazelbui
 mkdir rattle-dev && cd rattle-dev
 git clone https://github.com/anthropics/rattle
 git -C rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
-for name in base crypto postgres; do git clone https://github.com/jtrefry/rattle-$name; done
+for name in base crypto postgres; do git clone https://github.com/jtrefry/rattle-framework-$name; done
 
 # Download the compiler, so that you do not have to build it
 mkdir -p rattle/rattle/build
-curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-tiny-api/releases/download/rattle-3237c14/rattle
+curl -fsSL -o rattle/rattle/build/rattle https://github.com/jtrefry/rattle-framework-api/releases/download/rattle-3237c14/rattle
 echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle" | sha256sum -c
 chmod +x rattle/rattle/build/rattle
 ```
@@ -138,7 +138,7 @@ chmod +x rattle/rattle/build/rattle
 The program above needs a PostgreSQL database. Some of the tests need one on `127.0.0.1:5432`, where the user, the password and the database are all named `tiny`:
 
 ```sh
-cd rattle-postgres
+cd rattle-framework-postgres
 PGHOST=127.0.0.1 PGUSER=tiny PGPASSWORD=tiny PGDATABASE=tiny bazel run //:greet
 ```
 

@@ -13,12 +13,12 @@ bazel_dep(name = "rattle_framework_crypto")
 
 local_path_override(
     module_name = "rattle_framework_crypto",
-    path = "../rattle-crypto",
+    path = "../rattle-framework-crypto",
 )
 
 bazel_dep(name = "rattle_framework_base")
 
 local_path_override(
     module_name = "rattle_framework_base",
-    path = "../rattle-base",
+    path = "../rattle-framework-base",
 )
