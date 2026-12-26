@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! SCRAM-SHA-256 client for PostgreSQL (RFC 5802, RFC 7677).
