@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-postgres: PostgreSQL, with SCRAM login. Values travel apart from the SQL. The picture is of Jungle Venom, a green rattlesnake among ferns.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-postgres: A PostgreSQL client that stops SQL injection. The picture is of Jungle Venom, a green rattlesnake among ferns.">
 </p>
 
 <h1 align="center">rattle-postgres</h1>
 
 <p align="center">
-  <b>A PostgreSQL client for <a href="https://github.com/anthropics/rattle">Rattle</a> that keeps values out of the SQL, and makes the server prove itself.</b>
+  <b>A PostgreSQL client for <a href="https://github.com/anthropics/rattle">Rattle</a> that protects you from SQL injection.</b>
 </p>
 
 <p align="center">
